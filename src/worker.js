@@ -238,7 +238,7 @@ async function adminPage(env, msg) {
     h += '</table>';
   }
   if (errs.length) { h += '<h2>Recent errors</h2><table><tr><th>Job</th><th>Run</th><th>Assistant</th><th>Status</th><th>Error</th></tr>'; for (const e of errs) h += '<tr><td>' + e.id + '</td><td>' + e.run_id + '</td><td>' + esc(LABEL[e.engine] || e.engine) + '</td><td>' + esc(e.status) + '</td><td class="err">' + esc(e.error) + '</td></tr>'; h += '</table>'; }
-  h += '<p class="muted">Public pages: <a href="/league/stabilisers">/league/stabilisers</a> &middot; <a href="/league/decking">/league/decking</a> &middot; <a href="/league/lighting">/league/lighting</a> &middot; <a href="/league/brokerage">/league/brokerage</a> &middot; <a href="/league/">/league/</a> &middot; <a href="/admin/sources">Sources by month</a></p>';
+  h += '<p class="muted">Public pages: <a href="/league/stabilisers">/league/stabilisers</a> &middot; <a href="/league/decking">/league/decking</a> &middot; <a href="/league/lighting">/league/lighting</a> &middot; <a href="/league/brokerage">/league/brokerage</a> &middot; <a href="/league/tenders">/league/tenders</a> &middot; <a href="/league">/league/</a> &middot; <a href="/admin/sources">Sources by month</a></p>';
   return page('AI tracker admin', h);
 }
 
@@ -450,7 +450,7 @@ function ckResult(c) {
     '<p class="muted">Founding price &pound;20 a month, or &pound;200 a year.' + (named < ok.length ? ' Missing from answers? The &pound;250 visibility fix gives you ready-to-paste text and page edits for your own website. <a href="/#pricing">See pricing</a>' : '') + '</p>';
   if (c.interest) h += '<p><b>Thank you. We will email the full report to ' + esc(c.email) + '.</b></p>';
   else h += '<form method="post" action="/check/r/' + esc(c.id) + '/report"><label for="email">Send me the full report</label><input id="email" name="email" type="email" required maxlength="120" value="' + esc(c.email || '') + '" placeholder="you@company.com"><button type="submit">Send me the report</button></form>';
-  h += '</div><p class="muted">Answers come from ChatGPT&#39;s official connection and can differ slightly from what a signed-in user sees. <a href="/check">Check another company</a> &middot; <a href="/league/">See the leagues</a></p>';
+  h += '</div><p class="muted">Answers come from ChatGPT&#39;s official connection and can differ slightly from what a signed-in user sees. <a href="/check">Check another company</a> &middot; <a href="/league">See the leagues</a></p>';
   return h;
 }
 async function ckStart(req, env) {
@@ -531,15 +531,26 @@ const SITE_CSS = '.sect{display:flex;flex-wrap:wrap;gap:10px}.sect a{display:inl
 const GTM_ID = 'GTM-T8KBR82H';
 const GTM_HEAD = '<script>window.dataLayer=window.dataLayer||[];function gtag(){dataLayer.push(arguments);}gtag("js",new Date());dataLayer.push({"gtm.start":new Date().getTime(),event:"gtm.js"});</script><script async src="https://www.googletagmanager.com/gtm.js?id=' + GTM_ID + '"></script>';
 const GTM_BODY = '<noscript><iframe src="https://www.googletagmanager.com/ns.html?id=' + GTM_ID + '" height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>';
-const SITE_HEAD = '<header class="hd"><nav aria-label="Main"><a class="logo" href="/">YachtingSignals</a><div class="nav"><a href="/league/">Leagues</a><a href="/#how">How it works</a><a href="/#pricing">Pricing</a><a class="cta" href="/check">Free AI check</a></div></nav></header>';
+const SITE_HEAD = '<header class="hd"><nav aria-label="Main"><a class="logo" href="/">YachtingSignals</a><div class="nav"><a href="/league">Leagues</a><a href="/#how">How it works</a><a href="/#pricing">Pricing</a><a class="cta" href="/check">Free AI check</a></div></nav></header>';
 const SITE_FOOT = '<footer class="ft"><div class="wrap" style="padding:0"><div class="cols"><div class="col" style="max-width:380px"><div class="serif" style="font-size:21px;color:#fff;font-weight:700">YachtingSignals</div><div>Which suppliers the AI assistants recommend. An independent monthly measurement, not a paid ranking.</div><a href="mailto:hello@yachtingsignals.com" style="font-weight:700">hello@yachtingsignals.com</a></div>' +
-  '<div class="cols"><div class="col"><div class="hdr">Leagues</div><a href="/league/stabilisers">Stabilisers</a><a href="/league/decking">Decking and flooring</a><a href="/league/lighting">Lighting</a><a href="/league/brokerage">Brokerage and charter</a><span>More categories soon</span></div><div class="col"><div class="hdr">For suppliers</div><a href="/check">Free AI check</a><a href="/#pricing">Pricing</a><a href="/#how">How it works</a></div><div class="col"><div class="hdr">Legal</div><a href="/privacy">Privacy</a></div></div></div>' +
+  '<div class="cols"><div class="col"><div class="hdr">Leagues</div><!--LEAGUE_LINKS--><span>More categories soon</span></div><div class="col"><div class="hdr">For suppliers</div><a href="/check">Free AI check</a><a href="/#pricing">Pricing</a><a href="/#how">How it works</a><a href="/insights">Insights</a></div><div class="col"><div class="hdr">Legal</div><a href="/privacy">Privacy</a></div></div></div>' +
   '<div class="legal">YachtingSignals is a trading name of TENFEET LTD, company number 09894030. Registered office: 128 City Road, London, EC1V 2NX. &copy; 2026 TENFEET LTD.</div></div></footer>';
+
+// League links: built from active categories that have a public run, so new leagues appear in the footer and homepage automatically.
+let LIVE_LEAGUES = null, LIVE_AT = 0;
+const DEFAULT_LEAGUES = [{ id: 'stabilisers', name: 'Stabilisers' }, { id: 'decking', name: 'Decking and flooring' }, { id: 'lighting', name: 'Lighting' }, { id: 'brokerage', name: 'Brokerage and charter' }, { id: 'tenders', name: 'Tenders and limo tenders' }];
+async function liveLeagueList(env) {
+  const out = [];
+  for (const c of (await env.DB.prepare("SELECT id, name FROM categories WHERE active = 1 ORDER BY (id = 'stabilisers') DESC, name").all()).results) { if (await publicRun(env, c.id)) out.push(c); }
+  LIVE_LEAGUES = out; LIVE_AT = Date.now();
+  return out;
+}
+function leagueLinks() { return (LIVE_LEAGUES && LIVE_LEAGUES.length ? LIVE_LEAGUES : DEFAULT_LEAGUES).map(function (c) { return '<a href="/league/' + esc(c.id) + '">' + esc(c.name) + '</a>'; }).join(''); }
 function sitePage(title, body, o) {
   o = o || {};
   return new Response('<!doctype html><html lang="en"><head>' + GTM_HEAD + '<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' + (o.noindex ? '<meta name="robots" content="noindex">' : '') + (o.refresh ? '<meta http-equiv="refresh" content="' + o.refresh + '">' : '') + '<title>' + esc(title) + '</title>' + (o.desc ? '<meta name="description" content="' + esc(o.desc) + '">' : '') +
     '<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=Nunito+Sans:opsz,wght@6..12,400;6..12,600;6..12,700;6..12,800&display=swap" rel="stylesheet">' +
-    (o.ld ? '<script type="application/ld+json">' + o.ld + '</script>' : '') + '<style>' + SITE_CSS + '</style></head><body>' + GTM_BODY + SITE_HEAD + body + SITE_FOOT + '</body></html>', { status: o.status || 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+    (o.ld ? '<script type="application/ld+json">' + o.ld + '</script>' : '') + '<style>' + SITE_CSS + '</style></head><body>' + GTM_BODY + SITE_HEAD + body + SITE_FOOT.replace('<!--LEAGUE_LINKS-->', leagueLinks()) + '</body></html>', { status: o.status || 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
 }
 function ckPage(title, body, indexable, refresh) { return sitePage(title, '<main class="narrow">' + body + '</main>', { noindex: !indexable, refresh: refresh }); }
 async function ipHash(req) { const hb = await crypto.subtle.digest('SHA-256', new TextEncoder().encode((req.headers.get('cf-connecting-ip') || '') + '|ys')); return Array.from(new Uint8Array(hb)).slice(0, 8).map(function (b) { return b.toString(16).padStart(2, '0'); }).join(''); }
@@ -580,7 +591,7 @@ async function leaguePage(env, cat) {
   if (!last) return sitePage(c.name + ' | YachtingSignals', h + '<p>No results yet.</p></main>');
   const d = await leagueData(env, last.id);
   const nQ = await nQuestions(env, last.id);
-  h += '<p class="lead">The top 10 brands from ' + d.tot + ' answers: ' + nQ + ' buyer questions asked of ' + engNames(d) + ' on ' + fmtDate(d.run.created_at) + ', with web search on. ' + (cat === 'brokerage' ? 'The questions are written the way a yacht buyer, seller or charter client would ask them.' : 'The questions are written the way a shipyard buyer, naval architect or refit manager would ask them.') + '</p>';
+  h += '<p class="lead">The top 10 brands from ' + d.tot + ' answers: ' + nQ + ' buyer questions asked of ' + engNames(d) + ' on ' + fmtDate(d.run.created_at) + ', with web search on. ' + (cat === 'brokerage' ? 'The questions are written the way a yacht buyer, seller or charter client would ask them.' : cat === 'tenders' ? 'The questions are written the way a yacht owner, captain or new-build project manager would ask them.' : 'The questions are written the way a shipyard buyer, naval architect or refit manager would ask them.') + '</p>';
   h += '<div class="card" style="padding:26px">' + pubTable(d, 10) + '</div>';
   h += '<div class="grid" style="margin-top:20px"><div class="card"><h3>How the score works</h3><p class="muted" style="margin:0">' + SCORE_NOTE + '</p></div><div class="card"><h3>Is your company on ChatGPT&rsquo;s shortlist?</h3><p style="color:var(--body)">Run a free check: three buyer questions on free ChatGPT, with web search on. It takes about a minute.</p><a class="btn" href="/check">Run my free check</a></div></div></main>';
   const ld = { '@context': 'https://schema.org', '@type': 'ItemList', name: 'Superyacht ' + c.name.toLowerCase() + ': brands most recommended by AI assistants, ' + fmtDate(d.run.created_at, true), itemListOrder: 'https://schema.org/ItemListOrderDescending', numberOfItems: Math.min(10, d.rows.length), itemListElement: d.rows.slice(0, 10).map(function (r, i) { return { '@type': 'ListItem', position: i + 1, name: r.name }; }) };
@@ -627,10 +638,9 @@ async function homePage(env, url) {
   const last = await publicRun(env, cat);
   const d = last ? await leagueData(env, last.id) : null;
   const es = d ? engList(d) : [], nE = es.length, nQ = d ? await nQuestions(env, last.id) : 0;
-  const live = [];
-  for (const c of (await env.DB.prepare('SELECT id, name FROM categories WHERE active = 1 ORDER BY (id = \'stabilisers\') DESC, name').all()).results) { if (await publicRun(env, c.id)) live.push(c); }
-  let h = '<section class="hero"><div class="in"><div class="hero-l"><p class="eyebrow">AI visibility for superyacht suppliers</p><h1>When a buyer asks ChatGPT for a shortlist, are you on it?</h1>' +
-    '<p class="lead">Shipyard buyers, refit managers and brokers now ask AI assistants who to call. YachtingSignals asks ChatGPT, Gemini, Claude and Perplexity those same questions every month, records every supplier they name and every website they trust, and publishes the results as free league tables.</p>';
+  const live = await liveLeagueList(env);
+  let h = '<section class="hero"><div class="in"><div class="hero-l"><p class="eyebrow">AI visibility for superyacht suppliers</p><h1>When buyers ask AI for a yacht supplier, are you the answer?</h1>' +
+    '<p class="lead">We show where your brand stands in ChatGPT, Gemini, Claude and Perplexity, and how to move up.</p>';
   if (live.length) h += '<p class="eyebrow" style="margin:28px 0 10px;font-size:12px">This month&rsquo;s league tables</p><div class="sect">' + live.map(function (c) { return '<a href="/league/' + esc(c.id) + '">' + esc(c.name) + ' <span aria-hidden="true">&rarr;</span></a>'; }).join('') + '</div>';
   h += '<p style="margin:22px 0 0"><a href="#check" style="font-weight:700">Is your company on the list? Run a free check &rarr;</a></p></div><div class="hero-r">' +
     '<div class="demo"><div class="bar0"><i></i><i></i><i></i><span>ChatGPT</span></div><div class="body">' +
@@ -646,7 +656,7 @@ async function homePage(env, url) {
     h += '<div class="card stats grid4" style="padding:24px 28px">' + stat(agree + ' of ' + nQ, 'buyer questions where ' + all + ' assistants named the same brand first') + (lead ? stat((lead.firsts || 0) + ' of ' + d.tot, 'answers name ' + esc(lead.name) + ' first. Being listed is not being recommended') : '') + stat(String(shared), 'websites trusted by ' + all + ' assistants. Each one reads different sources') + stat('1st', 'of every month: the same questions, asked again, so movement is real') + '</div>';
   }
   if (d) {
-    h += '<section class="s card" id="league" style="padding:30px"><div style="display:flex;flex-wrap:wrap;gap:4px 24px;justify-content:space-between;align-items:baseline"><h2>Who the AI assistants recommend: stabilisers</h2><span class="muted">Run ' + fmtDate(d.run.created_at) + ' &middot; ' + nQ + ' buyer questions &middot; ' + d.tot + ' answers</span></div><p style="color:var(--body);max-width:780px">Ranked by AI visibility score: how often each assistant names the brand, weighted by how many people use that assistant. The columns on the right show how many answers named it on each one.</p>' + pubTable(d, 10) + '<p style="margin:14px 0 0"><a href="/league/stabilisers" style="font-weight:700">Full league and method</a> &middot; <a href="/league/decking" style="font-weight:700">Also live: decking and flooring</a> &middot; <a href="/league/lighting" style="font-weight:700">lighting</a> &middot; <a href="/league/brokerage" style="font-weight:700">brokerage and charter</a> &middot; <a href="/league/">All leagues</a></p></section>';
+    h += '<section class="s card" id="league" style="padding:30px"><div style="display:flex;flex-wrap:wrap;gap:4px 24px;justify-content:space-between;align-items:baseline"><h2>Who the AI assistants recommend: stabilisers</h2><span class="muted">Run ' + fmtDate(d.run.created_at) + ' &middot; ' + nQ + ' buyer questions &middot; ' + d.tot + ' answers</span></div><p style="color:var(--body);max-width:780px">Ranked by AI visibility score: how often each assistant names the brand, weighted by how many people use that assistant. The columns on the right show how many answers named it on each one.</p>' + pubTable(d, 10) + '<p style="margin:14px 0 0"><a href="/league/stabilisers" style="font-weight:700">Full league and method</a> &middot; ' + live.filter(function (c) { return c.id !== cat; }).map(function (c, i) { return '<a href="/league/' + esc(c.id) + '" style="font-weight:700">' + (i === 0 ? 'Also live: ' : '') + esc(c.name.toLowerCase()) + '</a> &middot; '; }).join('') + '<a href="/league">All leagues</a></p></section>';
   }
   h += '<section class="s"><h2>What the November 2026 run showed</h2><div class="grid" style="margin-top:18px">' +
     '<div class="card" style="margin:0"><h3>Each assistant tells a different story</h3><p style="color:var(--body);margin:0">Humphree is named in 16 of 20 Claude answers but 7 on ChatGPT, the assistant most buyers use. Checking one assistant gives you only part of the picture.</p></div>' +
@@ -685,16 +695,19 @@ async function sitemapXml(env) {
     const r = await env.DB.prepare('SELECT substr(created_at, 1, 10) AS d FROM runs WHERE id = ?').bind(run.id).first();
     urls.push({ loc: base + '/league/' + encodeURIComponent(c.id), lastmod: r && r.d });
   }
+  urls.push({ loc: base + '/insights' });
+  try { for (const a of (await env.DB.prepare("SELECT slug, substr(COALESCE(updated_at, published_at),1,10) AS d FROM articles WHERE status = 'live'").all()).results) urls.push({ loc: base + '/insights/' + encodeURIComponent(a.slug), lastmod: a.d }); } catch (e) {}
   const xml = '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' +
     urls.map(function (u) { return '<url><loc>' + esc(u.loc) + '</loc>' + (u.lastmod ? '<lastmod>' + u.lastmod + '</lastmod>' : '') + '</url>'; }).join('\n') + '\n</urlset>\n';
   return new Response(xml, { headers: { 'content-type': 'application/xml; charset=utf-8' } });
 }
 
-export default {
+const app = {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
     const path = url.pathname;
     try {
+      if (!LIVE_LEAGUES || Date.now() - LIVE_AT > 300000) { try { await liveLeagueList(env); } catch (e) {} }
       if (path === '/robots.txt') return new Response('User-agent: *\nAllow: /\nDisallow: /admin\n\nSitemap: https://yachtingsignals.com/sitemap.xml\n', { headers: { 'content-type': 'text/plain; charset=utf-8' } });
       if (path === '/sitemap.xml') return await sitemapXml(env);
       if (path === '/') return await homePage(env, url);
@@ -703,6 +716,9 @@ export default {
       if (path === '/check' && req.method === 'POST') return await ckStart(req, env);
       if (path === '/check') return ckPage('Does ChatGPT recommend your company? Free check | YachtingSignals', ckForm(''), true);
       if (path.indexOf('/check/r/') === 0) return await ckShow(req, env, url);
+      if (path === '/insights') return await insightsIndex(env);
+      if (path.indexOf('/insights/') === 0) return await insightsArticle(env, decodeURIComponent(path.split('/')[2] || ''), false);
+      if (path === '/llms.txt') return await llmsTxt(env);
       if (path === '/league') return await leaguePage(env, '');
       if (path.indexOf('/league/') === 0) return await leaguePage(env, decodeURIComponent(path.split('/')[2] || ''));
       if (path.indexOf('/admin') === 0) {
@@ -717,6 +733,8 @@ export default {
         }
         if (path === '/admin' || path === '/admin/') return adminPage(env, '');
         const runId = Number(url.searchParams.get('run'));
+        if (path === '/admin/insights') return await adminInsights(env);
+        if (path.indexOf('/admin/insights/') === 0) return await insightsArticle(env, decodeURIComponent(path.split('/')[3] || ''), true);
         if (path === '/admin/sources') return await adminSources(env, false);
         if (path === '/admin/sources.csv') return await adminSources(env, true);
         if (path === '/admin/league') {
@@ -761,4 +779,329 @@ export default {
     }
     await tick(env, 5);
   }
+};
+
+// ---- Outreach report pages (/r/<slug>), private links, noindex. Data: outreach_pages table + the league run in D1.
+const YR_ENG = ['openai', 'gemini', 'claude', 'perplexity'];
+const YR_EN = { openai: 'ChatGPT', gemini: 'Gemini', claude: 'Claude', perplexity: 'Perplexity' };
+const YR_CATN = { stabilisers: 'superyacht stabilisers', decking: 'superyacht decking and flooring', lighting: 'superyacht lighting', brokerage: 'superyacht brokerage and charter', tenders: 'superyacht tenders and limo tenders', watermakers: 'superyacht watermakers' };
+const YR_CATS = { stabilisers: 'Stabilisers', decking: 'Decking & flooring', lighting: 'Lighting', brokerage: 'Brokerage & charter', tenders: 'Tenders & limo tenders', watermakers: 'Watermakers' };
+const YR_RUNDATE = { 12: '18 November 2026', 15: '21 November 2026', 16: '21 November 2026', 17: '22 November 2026', 18: '24 November 2026', 19: '25 November 2026' };
+const YR_CSS = `:root{--bg:#FBF8F3;--fg:#1F3240;--muted:#4E5F6C;--line:#E4DDD2;--card:#FFFFFF;--hero:#1F3240;--hero2:#2B4556;--herofg:#FFFFFF;--herosub:#C9D3DB;--accent:#1F7A99;--eyebrow:#8FD0EC;--yes:#1D6B4F;--yesbg:#DDF0E7;--no:#8A4B1B;--nobg:#F6E6D8;--na:#6B7780;
+--display:'Fraunces',Georgia,serif;--body:'Nunito Sans',system-ui,-apple-system,sans-serif}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--bg:#121C24;--fg:#E7EDF1;--muted:#A9B7C1;--line:#2B3A46;--card:#1A2731;--hero:#0B141B;--hero2:#1E3140;--herofg:#FFFFFF;--herosub:#B8C6D0;--accent:#7CC4E0;--eyebrow:#8FD0EC;--yes:#9BE0BF;--yesbg:#183A2D;--no:#F1BE93;--nobg:#3E2A1B;--na:#8996A0;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#121C24;--fg:#E7EDF1;--muted:#A9B7C1;--line:#2B3A46;--card:#1A2731;--hero:#0B141B;--hero2:#1E3140;--herofg:#FFFFFF;--herosub:#B8C6D0;--accent:#7CC4E0;--eyebrow:#8FD0EC;--yes:#9BE0BF;--yesbg:#183A2D;--no:#F1BE93;--nobg:#3E2A1B;--na:#8996A0;color-scheme:dark}
+body{background:var(--bg);color:var(--fg);font-family:var(--body);font-size:16px;line-height:1.55}
+a{color:var(--accent)}
+.wrap{max-width:1080px;margin:0 auto;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+.top{background:var(--hero);color:var(--herofg);padding-block:18px}
+.top .wrap{display:flex;flex-wrap:wrap;gap:8px 16px;justify-content:space-between;align-items:baseline}
+.brand{font-family:var(--display);font-weight:600;font-size:18px}
+.meta{font-size:14px;color:var(--herosub)}
+.hero{background:var(--hero);color:var(--herofg);padding-block:36px 56px}
+.hero .wrap{display:flex;flex-direction:column;gap:16px}
+.eyebrow{margin:0;font-size:13px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--eyebrow)}
+h1{margin:0;font-family:var(--display);font-size:clamp(34px,5vw,54px);line-height:1.05;text-wrap:balance}
+.lede{margin:0;font-size:18px;line-height:1.6;color:var(--herosub);max-width:68ch}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin-top:8px}
+.stat{background:var(--hero2);border-radius:12px;padding:18px}
+.stat b{display:block;font-family:var(--display);font-size:38px;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums}
+.stat span{font-size:15px;color:var(--herosub)}
+main .wrap{display:flex;flex-direction:column;gap:44px;padding-block:44px}
+section{display:flex;flex-direction:column;gap:14px;min-width:0}
+h2{margin:0;font-family:var(--display);font-size:27px;line-height:1.2;text-wrap:balance}
+.sub{margin:0;color:var(--muted);max-width:72ch}
+.engines{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}
+.eng{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;display:flex;flex-direction:column;gap:6px}
+.eng h3{margin:0;font-size:16px}
+.eng .n{font-family:var(--display);font-size:32px;font-weight:700;font-variant-numeric:tabular-nums}
+.eng .n small{font-family:var(--body);font-size:15px;font-weight:600;color:var(--muted)}
+.bar{height:8px;border-radius:4px;background:var(--line);overflow:hidden}.bar i{display:block;height:100%;background:var(--accent)}
+.eng p{margin:0;font-size:14px;color:var(--muted)}
+.quotes{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}
+blockquote{margin:0;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;display:flex;flex-direction:column;gap:10px}
+blockquote p{margin:0;font-family:var(--display);font-size:18px;line-height:1.45}
+blockquote footer{font-size:13px;color:var(--muted)}
+.tbl{overflow-x:auto;border:1px solid var(--line);border-radius:12px;background:var(--card)}
+table{border-collapse:collapse;width:100%;font-size:14px;min-width:720px}
+th,td{padding:9px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+th{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);font-weight:700}
+td.c,th.c{text-align:center;white-space:nowrap;font-variant-numeric:tabular-nums}
+tr:last-child td{border-bottom:0}
+.pill{display:inline-block;min-width:34px;padding:2px 8px;border-radius:999px;font-weight:700;font-size:13px}
+.y{background:var(--yesbg);color:var(--yes)}.x{color:var(--na)}
+.key{display:flex;flex-wrap:wrap;gap:8px 18px;font-size:14px;color:var(--muted);margin:0}
+.wins{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:14px;counter-reset:w}
+.win{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;display:flex;flex-direction:column;gap:8px}
+.win h3{margin:0;font-size:17px}.win p{margin:0;font-size:15px;color:var(--muted)}
+.win .num{font-family:var(--display);font-size:22px;font-weight:700;color:var(--accent)}
+.offer{background:var(--hero);color:var(--herofg);border-radius:14px;padding:26px;display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}
+.offer h3{margin:0 0 6px;font-family:var(--display);font-size:22px}.offer p{margin:0;color:var(--herosub);font-size:15px}
+.fine{font-size:13px;color:var(--muted);max-width:90ch;margin:0}
+.next{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px 26px}
+.next h2{margin-top:0}.next ol{margin:0;padding-left:22px}.next li{margin:0 0 8px}.next li:last-child{margin-bottom:0}
+ul.plain{margin:0;padding-left:20px;display:flex;flex-direction:column;gap:4px}
+@media print{body{background:#fff}.tbl{overflow:visible}table{min-width:0}section,.win,blockquote,.eng,tr{break-inside:avoid}main .wrap{padding-block:28px;gap:30px}}`;
+function yrTm(n) { return n === 1 ? 'once' : `${n} times`; }
+function yrEsc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#x27;'); }
+function yrOrd(n) { n = Math.trunc(n); const t = n % 100; const s = (t >= 10 && t <= 20) ? 'th' : ({ 1: 'st', 2: 'nd', 3: 'rd' }[n % 10] || 'th'); return n + s; }
+function yrRound(x) { const f = Math.floor(x), d = x - f; if (d > 0.5) return f + 1; if (d < 0.5) return f; return f % 2 === 0 ? f : f + 1; }
+function yrRe(s) { return s.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&'); }
+const YR_W = /[\p{L}\p{N}_]/u;
+function yrWordRe(n) {
+  const a = Array.from(n), first = YR_W.test(a[0]), last = YR_W.test(a[a.length - 1]);
+  return new RegExp((first ? '(?<![\\p{L}\\p{N}_])' : '(?<=[\\p{L}\\p{N}_])') + yrRe(n) + (last ? '(?![\\p{L}\\p{N}_])' : '(?=[\\p{L}\\p{N}_])'), 'iu');
+}
+function yrStripChars(s, chars) { let a = 0, b = s.length; while (a < b && chars.includes(s[a])) a++; while (b > a && chars.includes(s[b - 1])) b--; return s.slice(a, b); }
+function yrClean(s) {
+  s = s.replace(/\(\[[^\]]*\]\([^)]*\)\)/g, '');
+  s = s.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+  s = s.replace(/https?:\/\/\S+/g, '');
+  s = s.replace(/\[(?:web:)?\d+\]/g, '');
+  s = s.split('**').join('').split('__').join('').split('`').join('');
+  s = s.trim().replace(/^[#>\-\*\d\.\s]+/, '');
+  s = yrStripChars(s.replace(/\s+/g, ' '), ' |;:-');
+  return s;
+}
+function yrQuotes(names, answerIds, texts, ANS) {
+  const out = [];
+  const plain = names.map(n => new RegExp(yrRe(n), 'i')), word = names.map(yrWordRe);
+  for (const aid of answerIds) {
+    const t = texts[aid]; if (!t) continue;
+    const a = ANS[aid]; let parts = [];
+    for (const line of t.split('\n')) {
+      if (line.includes('|')) {
+        const cells = line.split('|').filter(c => c.trim());
+        if (plain.some(r => r.test(line))) {
+          const cs = cells.slice(0, 3).map(yrClean).filter(Boolean);
+          if (cs.length) parts.push(cs[0] + (cs.length > 1 ? ': ' + cs.slice(1).join('; ') : ''));
+        }
+      } else parts = parts.concat(line.split(/(?<=[.!?])\s+/));
+    }
+    for (const p of parts) {
+      const c = yrClean(p), len = Array.from(c).length;
+      if (len < 60 || len > 230) continue;
+      if (!word.some(r => r.test(c))) continue;
+      if ((c.match(/,/g) || []).length > 6) continue;
+      out.push([a.engine, a.prompt_id, c]); break;
+    }
+  }
+  const chosen = [], used = new Set();
+  for (const e of YR_ENG.concat(YR_ENG)) {
+    for (const q of out) if (q[0] === e && !used.has(q[1]) && !chosen.some(x => x[2] === q[2])) { chosen.push(q); used.add(q[1]); break; }
+    if (chosen.length >= 3) break;
+  }
+  return chosen.slice(0, 3);
+}
+// d: {answers:[{id,prompt_id,engine}], mentions:[{answer_id,brand_id,position}], cites:[{answer_id,domain}], brands:{id:{name,aliases,kind}}, prompts:{id:{n,text,weight}}, texts:{id:text}}
+function yrCompute(m, d) {
+  const B = d.brands, P = d.prompts, bid = m.brand_id, lid = m.leader_id;
+  const ment = new Map(); for (const x of d.mentions) { if (!ment.has(x.answer_id)) ment.set(x.answer_id, []); ment.get(x.answer_id).push(x); }
+  const cites = new Map(); for (const c of d.cites) { const dm = c.domain.toLowerCase().replace(/^www\./, ''); if (!cites.has(c.answer_id)) cites.set(c.answer_id, []); cites.get(c.answer_id).push(dm); }
+  const ANS = {}; const nE = {}; for (const a of d.answers) { ANS[a.id] = a; nE[a.engine] = (nE[a.engine] || 0) + 1; }
+  const total = d.answers.length;
+  const kind = b => (B[b] || {}).kind;
+  const grid = new Map(), top3 = {};
+  for (const a of d.answers) {
+    const ms = (ment.get(a.id) || []).slice().sort((x, y) => x.position - y.position);
+    const pos = new Map();
+    for (const x of ms) if (x.brand_id && !pos.has(x.brand_id)) pos.set(x.brand_id, x.position);
+    grid.set(a.prompt_id + '|' + a.engine, { aid: a.id, pid: a.prompt_id, e: a.engine, pos });
+    if (a.engine === 'openai') {
+      const seen = [];
+      for (const x of ms) if (x.brand_id && !seen.includes(x.brand_id) && kind(x.brand_id) === 'maker') seen.push(x.brand_id);
+      top3[a.prompt_id] = seen.slice(0, 3).map(b => B[b].name);
+    }
+  }
+  const place = (pos, b) => { if (!pos.has(b)) return 0; const order = [...pos.entries()].sort((x, y) => x[1] - y[1]).map(x => x[0]); return order.indexOf(b) + 1; };
+  const G = [...grid.values()];
+  const myAns = G.filter(g => g.pos.has(bid)).map(g => g.aid);
+  const ldAns = G.filter(g => g.pos.has(lid)).length;
+  const first = G.filter(g => place(g.pos, bid) === 1).length, ldFirst = G.filter(g => place(g.pos, lid) === 1).length;
+  const perE = {}, perLd = {};
+  for (const e of YR_ENG) { perE[e] = G.filter(g => g.e === e && g.pos.has(bid)).length; perLd[e] = G.filter(g => g.e === e && g.pos.has(lid)).length; }
+  const prompts = [...new Set(d.answers.map(a => a.prompt_id))].sort((x, y) => P[x].n - P[y].n);
+  const qrows = prompts.map(p => {
+    const cells = YR_ENG.map(e => { const g = grid.get(p + '|' + e); return g ? place(g.pos, bid) : null; });
+    let rivals = 0; for (const e of YR_ENG) { const g = grid.get(p + '|' + e); if (g) for (const b of g.pos.keys()) if (kind(b) === 'maker') rivals++; }
+    return { n: P[p].n, q: P[p].text, w: P[p].weight, cells, top: top3[p] || [], rivals };
+  });
+  const isNamed = q => q.cells.some(c => c);
+  const missed = qrows.filter(q => !isNamed(q));
+  const missedKey = missed.slice().sort((a, b) => (b.w - a.w) || (b.rivals - a.rivals)).slice(0, 6);
+  const sl = qrows.filter(q => q.w === 3), slNamed = sl.filter(isNamed);
+  let ownC = 0, ldC = 0;
+  for (const a of d.answers) for (const c of (cites.get(a.id) || [])) { if (m.own && (c === m.own || c.endsWith('.' + m.own))) ownC++; if (m.ld_dom && c === m.ld_dom) ldC++; }
+  const brand = B[bid]; const names = [brand.name].concat(JSON.parse(brand.aliases || '[]'));
+  const qAns = myAns.slice().sort((x, y) => YR_ENG.indexOf(ANS[x].engine) - YR_ENG.indexOf(ANS[y].engine));
+  const quotes = yrQuotes(names, qAns, d.texts, ANS);
+  const ratio = e => perE[e] / Math.max(1, nE[e] || 1);
+  let best = YR_ENG[0]; for (const e of YR_ENG) if (ratio(e) > ratio(best)) best = e;
+  const withN = YR_ENG.filter(e => nE[e]); let worst = withN[0]; for (const e of withN) if (ratio(e) < ratio(worst)) worst = e;
+  return { cat: m.cat, run: m.run_id, nm: m.nm, rank: m.rank, score: m.score, ans: myAns.length, first, total, nq: prompts.length,
+    leader: B[lid].name, ld_score: m.ld_score, ld_ans: ldAns, ld_first: ldFirst, per_e: perE, per_e_ld: perLd, nE,
+    missed: missed.length, sl: sl.length, sl_named: slNamed.length, own: m.own, own_c: ownC, ld_dom: m.ld_dom, ld_c: ldC,
+    pubs: JSON.parse(m.pubs || '[]'), best_e: best, worst_e: worst, qrows, missedKey, quotes, P };
+}
+function yrHeadline(b, i) {
+  let s = `${b} is named in ${i.ans} of ${i.total} AI answers to ${i.nq} buyer questions about ${YR_CATN[i.cat]}, which puts you ${yrOrd(i.rank)} of ${i.nm} brands. `;
+  s += `The category leader, ${i.leader}, is named in ${i.ld_ans}. `;
+  const pe = i.per_e, ne = i.nE, be = i.best_e;
+  if (pe.openai === 0) s += `ChatGPT, which handles about 7 in 10 AI searches, did not name you in any of its ${ne.openai} answers. `;
+  else if (pe.openai / ne.openai < pe[be] / ne[be] / 2) s += `You do far better on ${YR_EN[be]} (${pe[be]} of ${ne[be]}) than on ChatGPT (${pe.openai} of ${ne.openai}), and ChatGPT carries most of the traffic. `;
+  else s += `ChatGPT names you in ${pe.openai} of its ${ne.openai} answers. `;
+  if (i.sl) s += `On the ${i.sl} shortlist questions, where a buyer asks who to call, you appear on ${i.sl_named}.`;
+  return s;
+}
+function yrWins(i) {
+  const w = [], mk = i.missedKey;
+  if (mk.length) {
+    const q = mk[0];
+    w.push(['Answer the questions you are missing', `None of the four assistants named you when asked: “${q.q}” They named ${q.top.slice(0, 3).join(', ') || 'other brands'} instead. A plain page on your own site that answers this question directly, with facts the AI can quote, is the quickest way in. You were missing from ${i.missed} of ${i.nq} questions in total.`]);
+  }
+  if (i.own) {
+    if (i.own_c === 0) w.push(['Get your own site read', `In ${i.total} answers the assistants never cited ${i.own}. ` + (i.ld_dom && i.ld_c ? `They cited ${i.ld_dom} ${yrTm(i.ld_c)}. ` : '') + "When the AI cannot find a clear page about what you make and for which yachts, it falls back on other brands' sites and on articles."]);
+    else w.push(['Give the AI more to quote from your site', `The assistants cited ${i.own} ${yrTm(i.own_c)} in ${i.total} answers` + (i.ld_dom && i.ld_c ? `, against ${i.ld_c} for ${i.ld_dom}` : '') + '. Pages that name yacht sizes, projects and specifications give them more to quote.']);
+  }
+  if (i.pubs.length) w.push(['Get into the articles they read', `In the answers that named other brands but not you, the assistants read ${i.pubs.slice(0, 3).map(p => p[0]).join(', ')} most often. A mention or a guide in those publications puts you into the sources the AI already trusts.`]);
+  const pe = i.per_e, ne = i.nE, e = i.worst_e, be = i.best_e;
+  w.push([`Close the gap on ${YR_EN[e]}`, `${YR_EN[e]} named you in ${pe[e]} of ${ne[e]} answers, against ${pe[be]} of ${ne[be]} on ${YR_EN[be]}. ` + (e === 'openai' ? 'ChatGPT is the one most buyers use, so this gap matters most.' : 'Each assistant reads different sources, so a gap here usually means a missing listing or article it relies on.')]);
+  return w.slice(0, 4);
+}
+function yrCell(c) { if (c === null) return '<td class="c x">–</td>'; if (c === 0) return '<td class="c x">·</td>'; return `<td class="c"><span class="pill y">${yrOrd(c)}</span></td>`; }
+// returns [headHtml, bodyHtml]
+function yrRender(m, i) {
+  const b = m.bname, cat = i.cat, pe = i.per_e, ne = i.nE, pl = i.per_e_ld, L = yrEsc(i.leader);
+  const head = [`<title>${yrEsc(b)} AI visibility report</title>`,
+    '<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600;9..144,700&family=Nunito+Sans:opsz,wght@6..12,400;6..12,600;6..12,700&display=swap">',
+    `<style>\n${YR_CSS}\n</style>`].join('\n');
+  const h = [`<header class="top"><div class="wrap"><span class="brand">YachtingSignals</span><span class="meta">Private report · ${yrEsc(YR_CATS[cat])} · November 2026</span></div></header>`,
+    `<div class="hero"><div class="wrap"><p class="eyebrow">Prepared for ${yrEsc(m.company)}</p><h1>How the AI assistants rank ${yrEsc(b)}</h1><p class="lede">${yrEsc(yrHeadline(b, i))}</p>`,
+    '<div class="stats">',
+    `<div class="stat"><b>${yrOrd(i.rank)}</b><span>of ${i.nm} brands the AIs named</span></div>`,
+    `<div class="stat"><b>${yrRound(i.score)}<small style="font-size:18px"> / 100</small></b><span>AI visibility score (${L} ${yrRound(i.ld_score)})</span></div>`,
+    `<div class="stat"><b>${i.ans}</b><span>of ${i.total} answers name you (${L} ${i.ld_ans})</span></div>`,
+    `<div class="stat"><b>${i.first}</b><span>answers name you first (${L} ${i.ld_first})</span></div>`,
+    '</div></div></div><main><div class="wrap">'];
+  h.push("<section><h2>Your results on each assistant</h2><p class=\"sub\">How many of each assistant's answers named you. The score weights them by how many people use each one: ChatGPT 71%, Gemini 19%, Claude 7%, Perplexity 3%.</p><div class=\"engines\">");
+  for (const e of YR_ENG) {
+    if (!ne[e]) continue;
+    const pct = yrRound(100 * pe[e] / ne[e]);
+    h.push(`<div class="eng"><h3>${YR_EN[e]}</h3><div class="n">${pe[e]} <small>of ${ne[e]} answers</small></div><div class="bar" role="img" aria-label="${pct}%"><i style="width:${pct}%"></i></div><p>${L}: ${pl[e]} of ${ne[e]}</p></div>`);
+  }
+  h.push('</div></section>');
+  if (i.quotes.length) {
+    h.push("<section><h2>How the AI describes you</h2><p class=\"sub\">Lines taken from this month's answers, word for word.</p><div class=\"quotes\">");
+    for (const [e, pid, q] of i.quotes) {
+      let qq = i.P[pid].text; if (Array.from(qq).length >= 90) { const c = Array.from(qq).slice(0, 87).join(''); const k = c.lastIndexOf(' '); qq = (k >= 0 ? c.slice(0, k) : c) + '…'; }
+      h.push(`<blockquote><p>“${yrEsc(q)}”</p><footer>${YR_EN[e]} · asked “${yrEsc(qq)}”</footer></blockquote>`);
+    }
+    h.push('</div></section>');
+  }
+  if (i.missedKey.length) {
+    h.push(`<section><h2>Questions where you were not named</h2><p class="sub">You were missing from all four assistants on ${i.missed} of the ${i.nq} questions. These are the ones that matter most, starting with shortlist questions where a buyer asks who to call.</p><div class="tbl"><table><thead><tr><th>Buyer question</th><th>Named first by ChatGPT</th></tr></thead><tbody>`);
+    for (const q of i.missedKey) h.push(`<tr><td>${yrEsc(q.q)}</td><td>${yrEsc(q.top.join(' · ') || 'No brand named')}</td></tr>`);
+    h.push('</tbody></table></div></section>');
+  }
+  const named = i.qrows.filter(q => q.cells.some(c => c));
+  if (named.length) {
+    h.push('<section><h2>Every question that named you</h2><p class="key"><span><span class="pill y">3rd</span> your place among the brands in that answer</span><span>· not named</span></p><div class="tbl"><table><thead><tr><th class="c">#</th><th>Buyer question</th>' + YR_ENG.map(e => `<th class="c">${YR_EN[e]}</th>`).join('') + "<th>ChatGPT's top 3</th></tr></thead><tbody>");
+    for (const q of named) h.push(`<tr><td class="c">${q.n}</td><td>${yrEsc(q.q)}</td>` + q.cells.map(yrCell).join('') + `<td>${yrEsc(q.top.join(' · '))}</td></tr>`);
+    h.push('</tbody></table></div></section>');
+  }
+  h.push('<section><h2>The websites the AI trusts here</h2>');
+  if (i.own) h.push(`<p class="sub">Your site, ${yrEsc(i.own)}, was cited ${yrTm(i.own_c)} across all ${i.total} answers` + (i.ld_dom ? `; ${yrEsc(i.ld_dom)} was cited ${yrTm(i.ld_c)}.` : '.') + '</p>');
+  if (i.pubs.length) h.push('<p class="sub">Sites read most often in the answers that named other brands but not you:</p><ul class="plain">' + i.pubs.map(p => `<li><b>${yrEsc(p[0])}</b>, in ${p[1]} answers</li>`).join('') + '</ul>');
+  h.push('</section>');
+  h.push('<section><h2>Your quickest wins</h2><div class="wins">');
+  yrWins(i).forEach(([t, txt], k) => h.push(`<div class="win"><span class="num">${k + 1}</span><h3>${yrEsc(t)}</h3><p>${yrEsc(txt)}</p></div>`));
+  h.push('</div></section>');
+  h.push("<section class=\"offer\"><div><h3>Monthly report, £20 a month</h3><p>Every month: your rank and score, every buyer question with your result on each assistant, who was named instead and how the AI describes you. Founding price £200 a year.</p></div><div><h3>Pro, £59 a month</h3><p>Everything in the monthly report, plus your own 50 search terms, paid and free ChatGPT compared, and every question asked as a buyer in the UK, Netherlands, Italy, France and the US.</p></div><div><h3>Visibility fix, £250</h3><p>These wins turned into ready-to-use page text for your site and a short list of publications to approach. Next month's report shows whether it worked.</p></div></section>");
+  h.push("<section class=\"next\"><h2>Next steps if you're interested</h2><ol><li><b>Reply or email.</b> Reply to the message you received, or write to <a href=\"mailto:ali@yachtingsignals.com\">ali@yachtingsignals.com</a>. A one-line \"interested\" is enough.</li><li><b>We agree what to track.</b> We confirm your category, the competitors you care about and the search terms your buyers use (up to 50 of your own on Pro).</li><li><b>You get the monthly report.</b> £20 a month, or £200 a year at the founding price, or Pro at £59 a month. Each report shows your rank, every question and who was named instead.</li><li><b>Optional: the £250 fix.</b> Ready-to-use page text and publications to approach, based on the wins above. The next report shows whether it worked.</li></ol></section>");
+  h.push(`<p class="fine">Prepared from ${i.nq} buyer questions asked of ChatGPT, Gemini, Claude and Perplexity with web search on, on ${YR_RUNDATE[i.run]} (${i.total} answers). Quotes are taken from the AI's answers, not from ${yrEsc(b)}, and YachtingSignals has not checked them. Results come from the assistants' official connections and can differ slightly from what a signed-in user sees. </p>`);
+  h.push(`<p class="fine">Questions, or want the monthly report or the fix? Reply to the message you received or write to <b>ali@yachtingsignals.com</b>. See the full league at <a href="https://yachtingsignals.com/league/${cat}">yachtingsignals.com/league/${cat}</a>. <a href="https://yachtingsignals.com/privacy">Privacy</a>.</p>`);
+  h.push('</div></main>');
+  return [head, h.join('\n')];
+}
+async function yrLoad(env, m) {
+  const q = (sql, ...a) => env.DB.prepare(sql).bind(...a).all().then(r => r.results);
+  const run = m.run_id;
+  const [answers, mentions, cites, brands, prompts] = await Promise.all([
+    q('SELECT id, prompt_id, engine FROM answers WHERE run_id = ? ORDER BY id', run),
+    q('SELECT answer_id, brand_id, position FROM mentions WHERE run_id = ? AND brand_id IS NOT NULL ORDER BY id', run),
+    q('SELECT answer_id, domain FROM citations WHERE run_id = ? ORDER BY id', run),
+    q('SELECT id, name, aliases, kind FROM brands WHERE id IN (SELECT DISTINCT brand_id FROM mentions WHERE run_id = ? AND brand_id IS NOT NULL) OR id = ? OR id = ?', run, m.brand_id, m.leader_id),
+    q('SELECT id, n, text, weight FROM prompts WHERE id IN (SELECT DISTINCT prompt_id FROM answers WHERE run_id = ?)', run)]);
+  const texts = {};
+  for (const r of await q('SELECT a.id, a.text FROM answers a WHERE a.run_id = ? AND a.id IN (SELECT answer_id FROM mentions WHERE run_id = ? AND brand_id = ?)', run, run, m.brand_id)) texts[r.id] = r.text;
+  const B = {}; for (const b of brands) B[b.id] = b; const P = {}; for (const p of prompts) P[p.id] = p;
+  return { answers, mentions, cites, brands: B, prompts: P, texts };
+}
+// preview = true (?preview=1): our own checks, left out of the view counter and Analytics.
+async function outreachPage(env, slug, ctx, preview) {
+  const hdr = { 'content-type': 'text/html; charset=utf-8', 'x-robots-tag': 'noindex, nofollow, noarchive', 'cache-control': 'private, no-store', 'referrer-policy': 'strict-origin-when-cross-origin' };
+  let m = null;
+  try { m = await env.DB.prepare('SELECT * FROM outreach_pages WHERE slug = ?').bind(slug).first(); } catch (e) { m = null; }
+  if (!m) return new Response('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Report not found</title></head><body style="font-family:system-ui,sans-serif;padding:40px 16px;max-width:640px;margin:0 auto"><h1>Report not found</h1><p>This link may be mistyped. Write to ali@yachtingsignals.com and we will send it again.</p><p><a href="/">YachtingSignals</a></p></body></html>', { status: 404, headers: hdr });
+  const d = await yrLoad(env, m);
+  const [head, body] = yrRender(m, yrCompute(m, d));
+  if (!preview) try { const p = env.DB.prepare("UPDATE outreach_pages SET views = views + 1, last_view = datetime('now') WHERE slug = ?").bind(slug).run(); if (ctx && ctx.waitUntil) ctx.waitUntil(p); else await p; } catch (e) {}
+  return new Response('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="robots" content="noindex, nofollow, noarchive">' + (preview ? '' : GTM_HEAD) + head + '</head><body style="margin:0">' + (preview ? '' : GTM_BODY) + body + '</body></html>', { headers: hdr });
+}
+
+// One address per page: https, no www, no trailing slash. Public pages also name it in a canonical tag.
+// ---- Insights articles (/insights). Articles live in D1 table `articles`; status 'draft' or 'live'.
+// Publish: UPDATE articles SET status='live', published_at=datetime('now') WHERE slug=?  (no deploy needed)
+// Drafts are viewable only behind admin login at /admin/insights/<slug>.
+async function insightsIndex(env) {
+  let rows = [];
+  try { rows = (await env.DB.prepare("SELECT slug, title, description, substr(published_at,1,10) AS d FROM articles WHERE status = 'live' ORDER BY published_at DESC").all()).results; } catch (e) { rows = []; }
+  let h = '<main class="wrap" style="padding-top:44px"><p class="eyebrow">Insights</p><h1>What the AI assistants say about superyacht suppliers</h1><p class="lead">Findings from our monthly runs: the same buyer questions asked of ChatGPT, Gemini, Claude and Perplexity, with web search on.</p>';
+  if (!rows.length) h += '<div class="card"><p style="margin:0">First articles coming soon. Meanwhile, see the <a href="/league">league tables</a>.</p></div>';
+  for (const r of rows) h += '<div class="card"><h3 style="margin:0 0 6px"><a href="/insights/' + esc(r.slug) + '">' + esc(r.title) + '</a></h3><p class="muted" style="margin:0">' + esc(r.d || '') + (r.description ? ' &middot; ' + esc(r.description) : '') + '</p></div>';
+  h += '</main>';
+  return sitePage('Insights: what AI recommends in yachting | YachtingSignals', h, { desc: 'Data from monthly runs of buyer questions on ChatGPT, Gemini, Claude and Perplexity: which superyacht suppliers and websites the AI assistants recommend.' });
+}
+function insightsLd(a) {
+  return JSON.stringify({ '@context': 'https://schema.org', '@type': 'Article', headline: a.title, description: a.description || '', datePublished: a.published_at || a.updated_at, dateModified: a.updated_at, mainEntityOfPage: CANON_BASE + '/insights/' + a.slug, author: { '@type': 'Organization', name: 'YachtingSignals', url: CANON_BASE }, publisher: { '@type': 'Organization', name: 'YachtingSignals', url: CANON_BASE } }).replace(/</g, '\\u003c');
+}
+async function insightsArticle(env, slug, admin) {
+  let a = null;
+  try { a = await env.DB.prepare('SELECT * FROM articles WHERE slug = ?' + (admin ? '' : " AND status = 'live'")).bind(slug).first(); } catch (e) { a = null; }
+  if (!a) return notFoundPage();
+  const banner = a.status !== 'live' ? '<div class="card" style="background:#fff4d6;margin-bottom:16px"><strong>Draft preview.</strong> Not public. Publish with: UPDATE articles SET status=\'live\', published_at=datetime(\'now\') WHERE slug=\'' + esc(a.slug) + '\'</div>' : '';
+  return sitePage(a.title + ' | YachtingSignals', '<main class="wrap" style="padding-top:44px">' + banner + a.body + '</main>', { desc: a.description, ld: insightsLd(a), noindex: a.status !== 'live' });
+}
+async function adminInsights(env) {
+  let rows = [];
+  try { rows = (await env.DB.prepare('SELECT slug, title, status, updated_at FROM articles ORDER BY updated_at DESC').all()).results; } catch (e) { rows = []; }
+  let h = '<h1>Insights articles</h1><table><tr><th>Status</th><th>Title</th><th>Updated</th></tr>';
+  for (const r of rows) h += '<tr><td>' + esc(r.status) + '</td><td><a href="/admin/insights/' + esc(r.slug) + '">' + esc(r.title) + '</a></td><td>' + esc(r.updated_at) + '</td></tr>';
+  return page('Insights admin', h + '</table>');
+}
+async function llmsTxt(env) {
+  let t = '# YachtingSignals\n\n> Independent monthly measurement of which superyacht suppliers ChatGPT, Gemini, Claude and Perplexity recommend to buyers. The same buyer questions are asked of each assistant with web search on; every brand named and every website cited is recorded. Nobody pays to be in a league.\n\n## League tables\n\n';
+  for (const c of (LIVE_LEAGUES && LIVE_LEAGUES.length ? LIVE_LEAGUES : DEFAULT_LEAGUES)) t += '- [' + c.name + '](' + CANON_BASE + '/league/' + c.id + ')\n';
+  let rows = [];
+  try { rows = (await env.DB.prepare("SELECT slug, title, description FROM articles WHERE status = 'live' ORDER BY published_at DESC").all()).results; } catch (e) { rows = []; }
+  if (rows.length) { t += '\n## Insights\n\n'; for (const r of rows) t += '- [' + r.title + '](' + CANON_BASE + '/insights/' + r.slug + ')' + (r.description ? ': ' + r.description : '') + '\n'; }
+  t += '\n## For suppliers\n\n- [Free AI check](' + CANON_BASE + '/check): three buyer questions on free ChatGPT for your company\n- [Pricing](' + CANON_BASE + '/#pricing)\n';
+  return new Response(t, { headers: { 'content-type': 'text/plain; charset=utf-8' } });
+}
+
+const CANON_BASE = 'https://yachtingsignals.com';
+export default {
+  async fetch(req, env, ctx) {
+    const url = new URL(req.url);
+    const read = req.method === 'GET' || req.method === 'HEAD';
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+    const ours = url.hostname === 'yachtingsignals.com' || url.hostname === 'www.yachtingsignals.com';
+    if (read && ours && (url.protocol !== 'https:' || url.hostname !== 'yachtingsignals.com' || path !== url.pathname)) return Response.redirect(CANON_BASE + path + url.search, 301);
+    if (read && /^\/r\/[a-z0-9-]{3,120}$/.test(path)) return outreachPage(env, path.slice(3), ctx, url.searchParams.has('preview'));
+    const res = await app.fetch(req, env, ctx);
+    const m = path.match(/^(?:\/$|\/check$|\/privacy$|\/league(?:\/[^\/]+|$)|\/insights(?:\/[^\/]+|$))/);
+    if (!read || !m || res.status !== 200) return res;
+    return new HTMLRewriter().on('head', { element(e) { e.append('<link rel="canonical" href="' + CANON_BASE + esc(m[0]) + '">', { html: true }); } }).transform(res);
+  },
+  async scheduled(event, env, ctx) { return app.scheduled(event, env, ctx); }
 };

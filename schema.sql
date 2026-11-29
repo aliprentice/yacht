@@ -1,6 +1,8 @@
--- D1 schema for the ai-tracker database (exported 23 Nov 2026). Structure only, no data.
+-- D1 schema for the ai-tracker database (exported 29 Nov 2026). Structure only, no data.
 
 CREATE TABLE answers (id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER UNIQUE, run_id INTEGER, prompt_id INTEGER, engine TEXT, model TEXT, text TEXT, created_at TEXT DEFAULT (datetime('now')), in_tok INTEGER DEFAULT 0, out_tok INTEGER DEFAULT 0, searches INTEGER DEFAULT 0, x_in INTEGER DEFAULT 0, x_out INTEGER DEFAULT 0, cached_tok INTEGER DEFAULT 0, reason_tok INTEGER DEFAULT 0);
+
+CREATE TABLE articles (slug TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT, body TEXT NOT NULL, cat TEXT, run_id INTEGER, status TEXT DEFAULT 'draft', published_at TEXT, updated_at TEXT DEFAULT (datetime('now')));
 
 CREATE TABLE brands (id INTEGER PRIMARY KEY AUTOINCREMENT, category_id TEXT NOT NULL, name TEXT NOT NULL, aliases TEXT DEFAULT '[]', exhibitor INTEGER DEFAULT 0, booth TEXT, website TEXT, kind TEXT DEFAULT 'maker', note TEXT);
 
@@ -12,11 +14,15 @@ CREATE TABLE checks (id TEXT PRIMARY KEY, created_at TEXT DEFAULT (datetime('now
 
 CREATE TABLE citations (id INTEGER PRIMARY KEY AUTOINCREMENT, answer_id INTEGER, run_id INTEGER, url TEXT, domain TEXT);
 
+CREATE TABLE contact_scan (row INTEGER PRIMARY KEY, url TEXT, status TEXT DEFAULT 'pending', result TEXT, updated_at TEXT);
+
 CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER NOT NULL, prompt_id INTEGER NOT NULL, engine TEXT NOT NULL, status TEXT DEFAULT 'pending', attempts INTEGER DEFAULT 0, error TEXT, updated_at TEXT DEFAULT (datetime('now')));
 
 CREATE TABLE leads (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, value TEXT, email TEXT, company TEXT, website TEXT, note TEXT, ip TEXT, created_at TEXT DEFAULT (datetime('now')));
 
 CREATE TABLE mentions (id INTEGER PRIMARY KEY AUTOINCREMENT, answer_id INTEGER, run_id INTEGER, engine TEXT, brand_id INTEGER, raw_name TEXT, position INTEGER, norm TEXT);
+
+CREATE TABLE outreach_pages (slug TEXT PRIMARY KEY, company TEXT NOT NULL, bname TEXT NOT NULL, brand_id INTEGER NOT NULL, cat TEXT NOT NULL, run_id INTEGER NOT NULL, rank INTEGER, nm INTEGER, score REAL, leader_id INTEGER, ld_score REAL, own TEXT, ld_dom TEXT, pubs TEXT, views INTEGER DEFAULT 0, last_view TEXT, created_at TEXT DEFAULT (datetime('now')));
 
 CREATE TABLE prompts (id INTEGER PRIMARY KEY AUTOINCREMENT, category_id TEXT NOT NULL, n INTEGER NOT NULL, text TEXT NOT NULL, persona TEXT, version INTEGER DEFAULT 1, active INTEGER DEFAULT 1, core INTEGER DEFAULT 1, weight INTEGER DEFAULT 1);
 
