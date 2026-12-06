@@ -1,8 +1,34 @@
--- D1 schema for the ai-tracker database (exported 29 Nov 2026). Structure only, no data.
+-- D1 schema for the ai-tracker database (exported 6 Dec 2026). Structure only, no data.
 
 CREATE TABLE answers (id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER UNIQUE, run_id INTEGER, prompt_id INTEGER, engine TEXT, model TEXT, text TEXT, created_at TEXT DEFAULT (datetime('now')), in_tok INTEGER DEFAULT 0, out_tok INTEGER DEFAULT 0, searches INTEGER DEFAULT 0, x_in INTEGER DEFAULT 0, x_out INTEGER DEFAULT 0, cached_tok INTEGER DEFAULT 0, reason_tok INTEGER DEFAULT 0);
 
 CREATE TABLE articles (slug TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT, body TEXT NOT NULL, cat TEXT, run_id INTEGER, status TEXT DEFAULT 'draft', published_at TEXT, updated_at TEXT DEFAULT (datetime('now')));
+
+CREATE TABLE articles_backup_20261203(
+  slug TEXT,
+  title TEXT,
+  description TEXT,
+  body TEXT,
+  cat TEXT,
+  run_id INT,
+  status TEXT,
+  published_at TEXT,
+  updated_at TEXT
+);
+
+CREATE TABLE articles_backup_20261205(
+  slug TEXT,
+  title TEXT,
+  description TEXT,
+  body TEXT,
+  cat TEXT,
+  run_id INT,
+  status TEXT,
+  published_at TEXT,
+  updated_at TEXT
+);
+
+CREATE TABLE batch_results (job_id INTEGER PRIMARY KEY, body TEXT, created_at TEXT DEFAULT (datetime('now')));
 
 CREATE TABLE brands (id INTEGER PRIMARY KEY AUTOINCREMENT, category_id TEXT NOT NULL, name TEXT NOT NULL, aliases TEXT DEFAULT '[]', exhibitor INTEGER DEFAULT 0, booth TEXT, website TEXT, kind TEXT DEFAULT 'maker', note TEXT);
 
@@ -16,7 +42,13 @@ CREATE TABLE citations (id INTEGER PRIMARY KEY AUTOINCREMENT, answer_id INTEGER,
 
 CREATE TABLE contact_scan (row INTEGER PRIMARY KEY, url TEXT, status TEXT DEFAULT 'pending', result TEXT, updated_at TEXT);
 
-CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER NOT NULL, prompt_id INTEGER NOT NULL, engine TEXT NOT NULL, status TEXT DEFAULT 'pending', attempts INTEGER DEFAULT 0, error TEXT, updated_at TEXT DEFAULT (datetime('now')));
+CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL DEFAULT (datetime('now')), kind TEXT NOT NULL, path TEXT, target TEXT, label TEXT, plan TEXT, from_path TEXT, country TEXT, bot INTEGER NOT NULL DEFAULT 0, owner INTEGER NOT NULL DEFAULT 0, ip TEXT, ua TEXT);
+
+CREATE TABLE fit_scan (row INTEGER, kind TEXT, url TEXT, result TEXT, at TEXT, PRIMARY KEY(row,kind,url));
+
+CREATE TABLE indexnow_log (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT DEFAULT (datetime('now')), n INTEGER, status INTEGER, note TEXT, urls TEXT);
+
+CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER NOT NULL, prompt_id INTEGER NOT NULL, engine TEXT NOT NULL, status TEXT DEFAULT 'pending', attempts INTEGER DEFAULT 0, error TEXT, updated_at TEXT DEFAULT (datetime('now')), batch_id TEXT);
 
 CREATE TABLE leads (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, value TEXT, email TEXT, company TEXT, website TEXT, note TEXT, ip TEXT, created_at TEXT DEFAULT (datetime('now')));
 
@@ -28,13 +60,26 @@ CREATE TABLE prompts (id INTEGER PRIMARY KEY AUTOINCREMENT, category_id TEXT NOT
 
 CREATE TABLE runs (id INTEGER PRIMARY KEY AUTOINCREMENT, category_id TEXT NOT NULL, label TEXT, prompt_limit INTEGER, created_at TEXT DEFAULT (datetime('now')), status TEXT DEFAULT 'running');
 
+CREATE INDEX events_created ON events(created_at);
+
+CREATE INDEX events_kind_target ON events(kind, target);
+
 CREATE INDEX ix_answers_run ON answers(run_id);
+
 CREATE INDEX ix_checks_created ON checks(created_at);
+
 CREATE INDEX ix_citations_answer ON citations(answer_id);
+
 CREATE INDEX ix_citations_run ON citations(run_id);
+
 CREATE INDEX ix_jobs_run ON jobs(run_id);
+
 CREATE INDEX ix_jobs_status ON jobs(status);
+
 CREATE INDEX ix_mentions_answer ON mentions(answer_id);
+
 CREATE INDEX ix_mentions_run ON mentions(run_id);
+
 CREATE INDEX jobs_status ON jobs(status);
+
 CREATE INDEX mentions_run ON mentions(run_id);

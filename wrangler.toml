@@ -27,6 +27,7 @@ PERPLEXITY_EFFORT = "low"
 # Secrets are NOT stored here. Set them with:
 #   wrangler secret put ADMIN_KEY
 #   wrangler secret put ANTHROPIC_API_KEY
+#   wrangler secret put BING_API_KEY
 #   wrangler secret put OPENAI_API_KEY
 #   wrangler secret put GEMINI_API_KEY
 #   wrangler secret put PERPLEXITY_API_KEY

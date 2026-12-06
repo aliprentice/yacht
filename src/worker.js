@@ -64,10 +64,8 @@ const ASK = {
   },
   claude: async function (env, q) {
     const model = env.CLAUDE_MODEL || 'claude-sonnet-5-5';
-    const j = await postJSON('https://api.anthropic.com/v1/messages', { 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' }, { model: model, max_tokens: 2000, messages: [{ role: 'user', content: q }], tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 3 }] }, 'claude');
-    let text = '', cites = [];
-    for (const b of (j.content || [])) if (b.type === 'text') { text += b.text || ''; for (const c of (b.citations || [])) if (c.url) cites.push(cite(c.url)); }
-    return { text: text, cites: cites, model: j.model || model, usage: j.usage || {} };
+    const j = await postJSON('https://api.anthropic.com/v1/messages', anthHdr(env), claudeParams(env, q), 'claude');
+    return claudeParse(j, model);
   }
 };
 
@@ -106,7 +104,7 @@ async function processJob(env, job) {
   if (!claimed.meta.changes) return;
   try {
     const p = await env.DB.prepare('SELECT p.text, p.category_id, c.name AS cname FROM prompts p JOIN categories c ON c.id = p.category_id WHERE p.id = ?').bind(job.prompt_id).first();
-    const res = await ASK[job.engine](env, p.text);
+    const res = (await batchedAnswer(env, job)) || await ASK[job.engine](env, p.text);
     if (!res.text || !res.text.trim()) throw new Error(job.engine + ': empty answer');
     const names = await extractBrands(env, p.cname, res.text);
     await env.DB.batch([
@@ -131,6 +129,7 @@ async function processJob(env, job) {
       stmts.push(env.DB.prepare('INSERT INTO mentions (answer_id, run_id, engine, brand_id, raw_name, position, norm) VALUES (?,?,?,?,?,?,?)').bind(aid, job.run_id, job.engine, bid, raw.trim(), pos, nn));
       if (!bid) stmts.push(env.DB.prepare('INSERT INTO candidates (category_id, norm, raw_name) VALUES (?,?,?) ON CONFLICT(category_id, norm) DO UPDATE SET seen = seen + 1').bind(p.category_id, nn, raw.trim()));
     }
+    stmts.push(env.DB.prepare('DELETE FROM batch_results WHERE job_id = ?').bind(job.id));
     stmts.push(env.DB.prepare("UPDATE jobs SET status='done', error=NULL, updated_at=datetime('now') WHERE id=?").bind(job.id));
     await env.DB.batch(stmts);
   } catch (e) {
@@ -140,13 +139,85 @@ async function processJob(env, job) {
   }
 }
 
+// ---- Claude batch mode (Anthropic Message Batches, 50% off). Used for runs labelled 'monthly' or containing '[batch]'. ----
+const CLAUDE_BATCH = true;
+const BATCH_RUNS = "SELECT id FROM runs WHERE status='running' AND (label='monthly' OR label LIKE '%[batch]%')";
+function anthHdr(env) { return { 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' }; }
+function claudeParams(env, q) {
+  const model = env.CLAUDE_MODEL || 'claude-sonnet-5-5';
+  return { model: model, max_tokens: 2000, messages: [{ role: 'user', content: q }], tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 3 }] };
+}
+function claudeParse(j, model) {
+  let text = '', cites = [];
+  for (const b of (j.content || [])) if (b.type === 'text') { text += b.text || ''; for (const c of (b.citations || [])) if (c.url) cites.push(cite(c.url)); }
+  return { text: text, cites: cites, model: j.model || model, usage: j.usage || {} };
+}
+async function claudeBatchStep(env) {
+  if (!CLAUDE_BATCH || !env.ANTHROPIC_API_KEY) return;
+  const H = anthHdr(env);
+  await env.DB.prepare("UPDATE jobs SET batch_id=NULL WHERE status='pending' AND batch_id LIKE 'claim%' AND updated_at < datetime('now','-10 minutes')").run();
+  // 1. collect finished batches
+  const open = (await env.DB.prepare("SELECT DISTINCT batch_id FROM jobs WHERE status='batched' AND batch_id LIKE 'msgbatch%'").all()).results;
+  for (const o of open) {
+    const bid = o.batch_id;
+    const r = await fetch('https://api.anthropic.com/v1/messages/batches/' + bid, { headers: H });
+    if (!r.ok) continue;
+    const b = await r.json();
+    if (b.processing_status !== 'ended' || !b.results_url) continue;
+    const rr = await fetch(b.results_url, { headers: H });
+    if (!rr.ok) continue;
+    const lines = (await rr.text()).split('\n');
+    const stmts = [];
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      let x; try { x = JSON.parse(line); } catch (e) { continue; }
+      const jid = parseInt(String(x.custom_id || '').slice(1), 10);
+      if (!jid) continue;
+      if (x.result && x.result.type === 'succeeded' && x.result.message) {
+        const body = claudeParse(x.result.message, x.result.message.model || '');
+        stmts.push(env.DB.prepare('INSERT OR REPLACE INTO batch_results (job_id, body) VALUES (?,?)').bind(jid, JSON.stringify(body)));
+        stmts.push(env.DB.prepare("UPDATE jobs SET status='pending', updated_at=datetime('now') WHERE id=? AND status='batched'").bind(jid));
+      } else {
+        const why = 'batch ' + ((x.result && x.result.type) || 'unknown') + ': ' + JSON.stringify((x.result && x.result.error) || '').slice(0, 200);
+        stmts.push(env.DB.prepare("UPDATE jobs SET status='pending', batch_id='realtime', error=?, updated_at=datetime('now') WHERE id=? AND status='batched'").bind(why, jid));
+      }
+    }
+    for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
+    // anything in this batch with no result line goes to the normal route
+    await env.DB.prepare("UPDATE jobs SET status='pending', batch_id='realtime', updated_at=datetime('now') WHERE status='batched' AND batch_id=?").bind(bid).run();
+  }
+  // 2. submit new claude jobs from batch runs
+  const token = 'claim' + Date.now() + Math.floor(Math.random() * 1e6);
+  await env.DB.prepare("UPDATE jobs SET batch_id=?, updated_at=datetime('now') WHERE id IN (SELECT id FROM jobs WHERE status='pending' AND engine='claude' AND batch_id IS NULL AND run_id IN (" + BATCH_RUNS + ") ORDER BY id LIMIT 2000)").bind(token).run();
+  const claimed = (await env.DB.prepare("SELECT j.id, p.text FROM jobs j JOIN prompts p ON p.id = j.prompt_id WHERE j.batch_id = ?").bind(token).all()).results;
+  if (!claimed.length) return;
+  const requests = claimed.map(function (c) { return { custom_id: 'j' + c.id, params: claudeParams(env, c.text) }; });
+  let bid = null;
+  try {
+    const j = await postJSON('https://api.anthropic.com/v1/messages/batches', H, { requests: requests }, 'claude-batch');
+    bid = j.id;
+  } catch (e) {
+    await env.DB.prepare("UPDATE jobs SET batch_id='realtime', error=? WHERE batch_id=?").bind(String((e && e.message) || e).slice(0, 300), token).run();
+    return;
+  }
+  await env.DB.prepare("UPDATE jobs SET status='batched', batch_id=?, updated_at=datetime('now') WHERE batch_id=? AND status='pending'").bind(bid, token).run();
+}
+async function batchedAnswer(env, job) {
+  if (job.engine !== 'claude' || !job.batch_id || job.batch_id.indexOf('msgbatch') !== 0) return null;
+  const row = await env.DB.prepare('SELECT body FROM batch_results WHERE job_id = ?').bind(job.id).first();
+  if (!row) return null;
+  try { return JSON.parse(row.body); } catch (e) { return null; }
+}
+// ---- end Claude batch mode ----
+
 async function tick(env, n) {
   const active = await env.DB.prepare("SELECT id FROM runs WHERE status = 'running' LIMIT 1").first();
   if (!active) return 0;
   await env.DB.prepare("UPDATE jobs SET status='pending' WHERE status='running' AND updated_at < datetime('now','-10 minutes')").run();
-  const jobs = (await env.DB.prepare("SELECT * FROM jobs WHERE status='pending' ORDER BY id LIMIT ?").bind(n).all()).results;
+  try { await claudeBatchStep(env); } catch (e) {}
+  const jobs = (await env.DB.prepare("SELECT * FROM jobs WHERE status='pending'" + (CLAUDE_BATCH ? " AND NOT (engine='claude' AND (batch_id IS NULL OR batch_id LIKE 'claim%') AND run_id IN (" + BATCH_RUNS + "))" : "") + " ORDER BY id LIMIT ?").bind(n).all()).results;
   await Promise.all(jobs.map(function (j) { return processJob(env, j); }));
-  await env.DB.prepare("UPDATE runs SET status='done' WHERE status='running' AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.run_id = runs.id AND jobs.status IN ('pending','running'))").run();
+  await env.DB.prepare("UPDATE runs SET status='done' WHERE status='running' AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.run_id = runs.id AND jobs.status IN ('pending','running','batched'))").run();
   return jobs.length;
 }
 
@@ -447,7 +518,7 @@ function ckResult(c) {
     '<li>Gemini, Claude and Perplexity as well as ChatGPT</li>' +
     '<li>100 buyer questions a month in your category, not 3</li>' +
     '<li>Your rank against competitors, and how it moves each month</li></ul>' +
-    '<p class="muted">Founding price &pound;20 a month, or &pound;200 a year.' + (named < ok.length ? ' Missing from answers? The &pound;250 visibility fix gives you ready-to-paste text and page edits for your own website. <a href="/#pricing">See pricing</a>' : '') + '</p>';
+    '<p class="muted">' + (decOffer() ? 'December offer for new sign-ups: &pound;10 a month or &pound;100 a year (normally &pound;20 a month or &pound;200 a year).' : 'Founding price &pound;20 a month, or &pound;200 a year.') + (named < ok.length ? ' Missing from an answer that matters? The &pound;250 <a href="/visibility-fix">visibility fix</a> fixes the page that should get you named.' : '') + '</p>';
   if (c.interest) h += '<p><b>Thank you. We will email the full report to ' + esc(c.email) + '.</b></p>';
   else h += '<form method="post" action="/check/r/' + esc(c.id) + '/report"><label for="email">Send me the full report</label><input id="email" name="email" type="email" required maxlength="120" value="' + esc(c.email || '') + '" placeholder="you@company.com"><button type="submit">Send me the report</button></form>';
   h += '</div><p class="muted">Answers come from ChatGPT&#39;s official connection and can differ slightly from what a signed-in user sees. <a href="/check">Check another company</a> &middot; <a href="/league">See the leagues</a></p>';
@@ -533,7 +604,7 @@ const GTM_HEAD = '<script>window.dataLayer=window.dataLayer||[];function gtag(){
 const GTM_BODY = '<noscript><iframe src="https://www.googletagmanager.com/ns.html?id=' + GTM_ID + '" height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>';
 const SITE_HEAD = '<header class="hd"><nav aria-label="Main"><a class="logo" href="/">YachtingSignals</a><div class="nav"><a href="/league">Leagues</a><a href="/#how">How it works</a><a href="/#pricing">Pricing</a><a class="cta" href="/check">Free AI check</a></div></nav></header>';
 const SITE_FOOT = '<footer class="ft"><div class="wrap" style="padding:0"><div class="cols"><div class="col" style="max-width:380px"><div class="serif" style="font-size:21px;color:#fff;font-weight:700">YachtingSignals</div><div>Which suppliers the AI assistants recommend. An independent monthly measurement, not a paid ranking.</div><a href="mailto:hello@yachtingsignals.com" style="font-weight:700">hello@yachtingsignals.com</a></div>' +
-  '<div class="cols"><div class="col"><div class="hdr">Leagues</div><!--LEAGUE_LINKS--><span>More categories soon</span></div><div class="col"><div class="hdr">For suppliers</div><a href="/check">Free AI check</a><a href="/#pricing">Pricing</a><a href="/#how">How it works</a><a href="/insights">Insights</a></div><div class="col"><div class="hdr">Legal</div><a href="/privacy">Privacy</a></div></div></div>' +
+  '<div class="cols"><div class="col"><div class="hdr">Leagues</div><!--LEAGUE_LINKS--><span>More categories soon</span></div><div class="col"><div class="hdr">For suppliers</div><a href="/check">Free AI check</a><a href="/#pricing">Pricing</a><a href="/#how">How it works</a><a href="/insights">Insights</a><a href="/about">About</a></div><div class="col"><div class="hdr">Legal</div><a href="/privacy">Privacy</a></div></div></div>' +
   '<div class="legal">YachtingSignals is a trading name of TENFEET LTD, company number 09894030. Registered office: 128 City Road, London, EC1V 2NX. &copy; 2026 TENFEET LTD.</div></div></footer>';
 
 // League links: built from active categories that have a public run, so new leagues appear in the footer and homepage automatically.
@@ -550,7 +621,7 @@ function sitePage(title, body, o) {
   o = o || {};
   return new Response('<!doctype html><html lang="en"><head>' + GTM_HEAD + '<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' + (o.noindex ? '<meta name="robots" content="noindex">' : '') + (o.refresh ? '<meta http-equiv="refresh" content="' + o.refresh + '">' : '') + '<title>' + esc(title) + '</title>' + (o.desc ? '<meta name="description" content="' + esc(o.desc) + '">' : '') +
     '<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=Nunito+Sans:opsz,wght@6..12,400;6..12,600;6..12,700;6..12,800&display=swap" rel="stylesheet">' +
-    (o.ld ? '<script type="application/ld+json">' + o.ld + '</script>' : '') + '<style>' + SITE_CSS + '</style></head><body>' + GTM_BODY + SITE_HEAD + body + SITE_FOOT.replace('<!--LEAGUE_LINKS-->', leagueLinks()) + '</body></html>', { status: o.status || 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+    (o.ld ? '<script type="application/ld+json">' + o.ld + '</script>' : '') + '<style>' + SITE_CSS + (o.css || '') + '</style></head><body>' + GTM_BODY + SITE_HEAD + body + SITE_FOOT.replace('<!--LEAGUE_LINKS-->', leagueLinks()) + '</body></html>', { status: o.status || 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
 }
 function ckPage(title, body, indexable, refresh) { return sitePage(title, '<main class="narrow">' + body + '</main>', { noindex: !indexable, refresh: refresh }); }
 async function ipHash(req) { const hb = await crypto.subtle.digest('SHA-256', new TextEncoder().encode((req.headers.get('cf-connecting-ip') || '') + '|ys')); return Array.from(new Uint8Array(hb)).slice(0, 8).map(function (b) { return b.toString(16).padStart(2, '0'); }).join(''); }
@@ -579,7 +650,7 @@ const SCORE_NOTE = 'AI visibility score: the share of answers naming the brand o
 async function leaguePage(env, cat) {
   if (!cat) {
     const cats = (await env.DB.prepare('SELECT id, name FROM categories WHERE active = 1 ORDER BY name').all()).results;
-    let h = '<main class="wrap" style="padding-top:44px"><p class="eyebrow">League tables</p><h1>Who the AI assistants recommend</h1><p class="lead">Every month we ask ChatGPT, Gemini, Claude and Perplexity the same buyer questions for each category, with web search on, and publish the top 10. Nobody pays to be in a league.</p>';
+    let h = '<main class="wrap" style="padding-top:44px"><p class="eyebrow">League tables</p><h1>Who the AI assistants recommend</h1><p class="lead">Every month we ask ChatGPT, Gemini, Claude and Perplexity the same buyer questions for each category, with web search on, and publish the top 30. Nobody pays to be in a league.</p>';
     for (const c of cats) { if (await publicRun(env, c.id)) h += '<div class="card"><h3 style="margin:0"><a href="/league/' + esc(c.id) + '">' + esc(c.name) + '</a></h3></div>'; }
     h += '<div class="card"><h3>Is your company on ChatGPT&rsquo;s shortlist?</h3><a class="btn" href="/check">Run my free check</a></div></main>';
     return sitePage('League tables: who the AI assistants recommend | YachtingSignals', h, { desc: 'Monthly league tables of the superyacht suppliers ChatGPT, Gemini, Claude and Perplexity recommend to buyers.' });
@@ -591,20 +662,231 @@ async function leaguePage(env, cat) {
   if (!last) return sitePage(c.name + ' | YachtingSignals', h + '<p>No results yet.</p></main>');
   const d = await leagueData(env, last.id);
   const nQ = await nQuestions(env, last.id);
-  h += '<p class="lead">The top 10 brands from ' + d.tot + ' answers: ' + nQ + ' buyer questions asked of ' + engNames(d) + ' on ' + fmtDate(d.run.created_at) + ', with web search on. ' + (cat === 'brokerage' ? 'The questions are written the way a yacht buyer, seller or charter client would ask them.' : cat === 'tenders' ? 'The questions are written the way a yacht owner, captain or new-build project manager would ask them.' : 'The questions are written the way a shipyard buyer, naval architect or refit manager would ask them.') + '</p>';
-  h += '<div class="card" style="padding:26px">' + pubTable(d, 10) + '</div>';
+  h += '<p class="muted ys-dateline" style="font-size:14px;margin:-6px 0 14px">Updated <time datetime="' + esc(String(d.run.created_at || '').slice(0, 10)) + '">' + fmtDate(d.run.created_at) + '</time> &middot; Refreshed monthly</p>';
+  h += '<p class="lead">The top ' + Math.min(30, d.rows.length) + ' brands from ' + d.tot + ' answers: ' + nQ + ' buyer questions asked of ' + engNames(d) + ' on ' + fmtDate(d.run.created_at) + ', with web search on. ' + (cat === 'brokerage' ? 'The questions are written the way a yacht buyer, seller or charter client would ask them.' : cat === 'tenders' ? 'The questions are written the way a yacht owner, captain or new-build project manager would ask them.' : 'The questions are written the way a shipyard buyer, naval architect or refit manager would ask them.') + '</p>';
+  h += '<div class="card" style="padding:26px">' + pubTable(d, 30) + '</div>';
   h += '<div class="grid" style="margin-top:20px"><div class="card"><h3>How the score works</h3><p class="muted" style="margin:0">' + SCORE_NOTE + '</p></div><div class="card"><h3>Is your company on ChatGPT&rsquo;s shortlist?</h3><p style="color:var(--body)">Run a free check: three buyer questions on free ChatGPT, with web search on. It takes about a minute.</p><a class="btn" href="/check">Run my free check</a></div></div></main>';
-  const ld = { '@context': 'https://schema.org', '@type': 'ItemList', name: 'Superyacht ' + c.name.toLowerCase() + ': brands most recommended by AI assistants, ' + fmtDate(d.run.created_at, true), itemListOrder: 'https://schema.org/ItemListOrderDescending', numberOfItems: Math.min(10, d.rows.length), itemListElement: d.rows.slice(0, 10).map(function (r, i) { return { '@type': 'ListItem', position: i + 1, name: r.name }; }) };
-  return sitePage('Who the AI assistants recommend: superyacht ' + c.name.toLowerCase() + ' | YachtingSignals', h, { desc: 'Which superyacht ' + c.name.toLowerCase() + ' brands ChatGPT, Gemini, Claude and Perplexity recommend to buyers, measured monthly by YachtingSignals.', ld: JSON.stringify(ld).replace(/</g, '\\u003c') });
+  const ld = { '@context': 'https://schema.org', '@type': 'ItemList', name: 'Superyacht ' + c.name.toLowerCase() + ': brands most recommended by AI assistants, ' + fmtDate(d.run.created_at, true), itemListOrder: 'https://schema.org/ItemListOrderDescending', numberOfItems: Math.min(30, d.rows.length), itemListElement: d.rows.slice(0, 30).map(function (r, i) { return { '@type': 'ListItem', position: i + 1, name: r.name }; }) };
+  return sitePage(leagueTitle(c.name), h, { desc: 'Which superyacht ' + c.name.toLowerCase() + ' brands ChatGPT, Gemini, Claude and Perplexity recommend to buyers, measured monthly by YachtingSignals.', ld: JSON.stringify(ld).replace(/</g, '\\u003c') });
 }
+function leagueTitle(n) { n = String(n || ''); if (/^[A-Z][a-z]/.test(n)) n = n.charAt(0).toLowerCase() + n.slice(1); n = n.replace(/\b(hvac)\b/gi, 'HVAC'); if (/^yacht /i.test(n)) n = n.slice(6); let t = 'Superyacht ' + n + ': AI league table | YachtingSignals'; if (t.length > 65) t = 'Superyacht ' + n + ' AI league | YachtingSignals'; if (t.length > 65) t = 'Superyacht ' + n + ' | YachtingSignals'; return t; }
 function notFoundPage() { return sitePage('Page not found | YachtingSignals', '<main class="narrow"><h1>Page not found</h1><p><a href="/">Go to the homepage</a></p></main>', { status: 404, noindex: true }); }
+// ===================== SERVICE SALES PAGES =====================
+// STRIPE PAYMENT LINKS: paste each Stripe Payment Link between the quotes, e.g. 'https://buy.stripe.com/abc123'.
+// While a link is empty, its Buy button jumps to the request form on the same offer page (#request), so no button is ever broken.
+const STRIPE_LINKS = {
+  report_december: '', // Monthly report, December offer: GBP 10 a month (shown until 31 December 2026)
+  report_monthly: '',  // Monthly report, normal price: GBP 20 a month (used from 1 January 2027)
+  report_yearly: '',   // Monthly report, yearly: GBP 100 a year for December 2026 sign-ups (December offer), GBP 200 a year founding price from 1 January 2027
+  pro: '',             // Pro: GBP 79 a month (extra markets/languages GBP 30 a month each)
+  fix: ''              // Visibility fix: GBP 250 one-off
+};
+// December offer on the monthly report: 50% off, shown until the end of 31 December 2026 (UK time), then the page goes back to GBP 20 by itself.
+const DEC_OFFER_END = Date.UTC(2027, 0, 1);
+function decOffer() { return Date.now() < DEC_OFFER_END; }
+const PLAN_PAGE = { report: 'monthly-report', pro: 'pro', fix: 'visibility-fix' };
+const PAGE_PLAN = { 'monthly-report': 'report', 'pro': 'pro', 'visibility-fix': 'fix' };
+function buyHref(key, plan) { const l = STRIPE_LINKS[key]; return l ? l : '/' + (PLAN_PAGE[plan] || 'monthly-report') + '#request'; }
+function reportBuyKey() { return decOffer() ? 'report_december' : 'report_monthly'; }
+
+const SALES_CSS = '.sp-hero{background:var(--mist);padding:52px 20px 64px}.sp-hero>.in{max-width:1120px;margin:0 auto;display:flex;flex-wrap:wrap;gap:36px 48px;align-items:flex-start}.sp-l{flex:999 1 520px;min-width:0}.sp-r{flex:1 1 320px;min-width:0}' +
+  '.sp-crumb{font-size:14px;margin:0 0 18px;color:var(--muted)}.sp-crumb a{color:var(--muted)}.sp-ticks{list-style:none;padding:0;margin:22px 0 0;display:grid;gap:10px}.sp-ticks li{display:flex;gap:12px;align-items:flex-start;color:var(--body);font-size:17px}.sp-ticks li:before{content:"";flex:0 0 22px;height:22px;margin-top:2px;border-radius:50%;background:var(--sea) url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 24 24%27%3E%3Cpath d=%27M6 12.5l4 4 8-9%27 fill=%27none%27 stroke=%27%23fff%27 stroke-width=%273%27 stroke-linecap=%27round%27 stroke-linejoin=%27round%27/%3E%3C/svg%3E") center/14px no-repeat}' +
+  '.buy{background:#fff;border-radius:22px;padding:28px;box-shadow:0 1px 2px rgba(31,50,64,.06),0 18px 48px rgba(31,50,64,.14);display:flex;flex-direction:column;gap:12px}.buy .tag{margin:0}.buy .amt{font-size:52px}.buy .was{font-size:20px;color:var(--muted);text-decoration:line-through;font-family:"Nunito Sans",sans-serif;font-weight:700;margin-right:6px}' +
+  '.buy .btn{width:100%;font-size:18px;padding:15px 22px;min-height:54px}.buy .alt{font-size:14px;text-align:center;margin:0}.buy .small{font-size:14px;color:var(--muted);margin:0;display:grid;gap:6px}.buy .small span:before{content:"\\2713";color:var(--sea);font-weight:800;margin-right:8px}' +
+  '.offer-flag{align-self:flex-start;background:var(--coral);color:#fff;font-weight:800;font-size:13px;letter-spacing:.04em;text-transform:uppercase;padding:6px 12px;border-radius:999px}.offer-note{background:#FBEDE6;color:#7A2E12;border-radius:12px;padding:10px 14px;font-size:14px;font-weight:700;margin:0}' +
+  '.feat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:18px;margin-top:22px}.fc{background:#fff;border-radius:18px;padding:22px 24px;box-shadow:0 1px 2px rgba(31,50,64,.05),0 6px 24px rgba(31,50,64,.06)}.fc .ic{width:40px;height:40px;border-radius:12px;background:var(--mist);color:var(--sea2);display:flex;align-items:center;justify-content:center;font-weight:800;font-family:Fraunces,Georgia,serif;font-size:19px;margin-bottom:12px}.fc p{color:var(--body);margin:0}' +
+  '.sp-sec{margin:64px 0}.sp-sec>p.sub{color:var(--body);max-width:760px}.quote{border-left:4px solid var(--sea);background:#fff;border-radius:0 18px 18px 0;padding:18px 22px;margin:0;color:var(--body)}.quote b{color:var(--ink)}' +
+  '.cta-band{background:var(--sea2);color:#fff;border-radius:24px;padding:36px 32px;display:flex;flex-wrap:wrap;gap:20px 40px;align-items:center;justify-content:space-between;margin:64px 0 0}.cta-band h2{color:#fff;margin:0 0 6px}.cta-band p{color:#E3EEF2;margin:0}.cta-band .btn{background:#fff;color:var(--sea2);font-size:18px;padding:14px 28px}.cta-band .btn:hover{background:var(--mist);color:var(--sea2)}' +
+  '.plans3{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:14px;margin-top:18px}.plans3 a{display:block;background:#fff;border:2px solid var(--line);border-radius:16px;padding:16px 18px;text-decoration:none;color:var(--ink)}.plans3 a:hover{border-color:var(--sea)}.plans3 a.on{border-color:var(--sea);background:var(--mist)}.plans3 b{display:block;font-size:16px}.plans3 span{color:var(--muted);font-size:14px}' +
+  '.faq{max-width:820px}.sp-who{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:18px;margin-top:18px}';
+
+function spTicks(a) { return '<ul class="sp-ticks">' + a.map(function (t) { return '<li>' + t + '</li>'; }).join('') + '</ul>'; }
+function spFeat(a) { return '<div class="feat-grid">' + a.map(function (f, i) { return '<div class="fc"><div class="ic">' + (i + 1) + '</div><h3>' + f[0] + '</h3><p>' + f[1] + '</p></div>'; }).join('') + '</div>'; }
+function spFaq(a) { return '<div class="faq">' + a.map(function (q) { return '<details><summary>' + q[0] + '</summary><p>' + q[1] + '</p></details>'; }).join('') + '</div>'; }
+function spPlans(on) {
+  const r = decOffer() ? '&pound;10 a month in December' : '&pound;20 a month';
+  const all = [['monthly-report', 'Monthly report', r], ['pro', 'Pro', '&pound;79 a month'], ['visibility-fix', 'Visibility fix', '&pound;250 one-off'], ['check', 'Free check', '3 questions on ChatGPT, free']];
+  return '<section class="sp-sec"><h2>Compare the options</h2><div class="plans3">' + all.map(function (p) { return '<a href="/' + p[0] + '"' + (p[0] === on ? ' class="on" aria-current="page"' : '') + '><b>' + p[1] + '</b><span>' + p[2] + '</span></a>'; }).join('') + '</div></section>';
+}
+const SP_RUN_FINDINGS = '<div class="sp-who">' +
+  '<p class="quote"><b>Each assistant tells a different story.</b> In the December 2026 brokerage run, Y.CO was named in 20 of 35 Claude answers but only 16 of 100 on ChatGPT, the assistant most buyers use.</p>' +
+  '<p class="quote"><b>ChatGPT reads your own website.</b> Its six most-cited sources were the brokers&rsquo; own sites, led by Fraser and Burgess. Claude&rsquo;s top sources were Wikipedia and yachtsforkings.com, Gemini&rsquo;s was yachtmann.com.</p>' +
+  '<p class="quote"><b>Where the buyer is changes the answer.</b> Denison Yachting was 9th overall but named first 11 times, including by three assistants for Fort Lauderdale.</p></div>';
+const SP_HOW = '<div class="grid steps" style="margin-top:18px">' +
+  '<div><div class="step">1 &middot; Ask</div><p style="color:var(--body)">On the 1st of each month, the same buyer questions in your category go to ChatGPT, Gemini, Claude and Perplexity, with web search on and no chat history.</p></div>' +
+  '<div><div class="step">2 &middot; Record</div><p style="color:var(--body)">Every brand named is recorded in order, with every website the assistant cited.</p></div>' +
+  '<div><div class="step">3 &middot; Score</div><p style="color:var(--body)">Brands are scored out of 100, weighted by real use: ChatGPT 71%, Gemini 19%, Claude 7%, Perplexity 3%.</p></div></div>';
+const SP_PLEDGE = '<div class="pledge"><b>Nobody pays to be in the league.</b> Rankings come only from what the assistants say. Paying customers get their own report and help with their gaps, never a place in the table.</div>';
+
+let SP_MSG = '';
+function planFormSection(k, msg) {
+  const p = PLANS[k];
+  return '<section class="sp-sec" id="request" style="scroll-margin-top:20px"><h2>' + p.head + '</h2><p class="sub">' + p.line + '</p><div style="max-width:640px">' + (msg ? '<p class="err">' + esc(msg) + '</p>' : '') +
+    '<form method="post" action="/start" class="card" style="position:relative"><input type="hidden" name="plan" value="' + k + '">' + HP +
+    '<label for="s-company">Company name</label><input id="s-company" name="company" required maxlength="80" autocomplete="organization"><label for="s-email">Work email</label><input id="s-email" name="email" type="email" required maxlength="120" autocomplete="email"><label for="s-website">Website</label><input id="s-website" name="website" maxlength="120" placeholder="example.com">' + (k === 'report' ? '<label for="s-billing">How would you like to pay?</label><select id="s-billing" name="billing"><option value="monthly">Monthly: ' + (decOffer() ? '&pound;10 a month (December offer)' : '&pound;20 a month') + '</option><option value="yearly">Yearly: ' + (decOffer() ? '&pound;100 a year (December offer)' : '&pound;200 a year') + '</option></select>' : '') + '<label for="s-note">Anything we should know? (optional)</label><textarea id="s-note" name="note" rows="3" maxlength="600"></textarea><button type="submit">' + p.cta + '</button></form>' +
+    '<p class="muted">We will email you a secure payment link and confirm the details before anything starts. Nothing is charged until you pay that link. Not sure yet? <a href="/check">Run the free check first</a>.</p></div>' +
+    (k === 'report' ? '<script>if(location.hash==="#yearly"){var b=document.getElementById("s-billing");b.value="yearly";document.getElementById("request").scrollIntoView()}</script>' : '') +
+    (msg ? '<script>document.getElementById("request").scrollIntoView()</script>' : '') + '</section>';
+}
+function salesShell(slug, title, desc, hero, buy, rest) {
+  if (PAGE_PLAN[slug]) { const form = planFormSection(PAGE_PLAN[slug], SP_MSG); const qi = rest.indexOf('<h2>Questions</h2>'); const ce = qi >= 0 ? rest.indexOf('</section>', qi) : -1; rest = ce >= 0 ? rest.slice(0, ce + 10) + form + rest.slice(ce + 10) : rest + form; }
+  if (PAGE_PLAN[slug]) rest = rest.replace(/<div class="cta-band">[\s\S]*?<\/a><\/div>/, ''); // the form is on the page now, so the buy banner under it is not needed
+  const body = '<section class="sp-hero"><div class="in"><div class="sp-l"><p class="sp-crumb"><a href="/">Home</a> &rsaquo; <a href="/#pricing">Pricing</a></p>' + hero + '</div><div class="sp-r">' + buy + '</div></div></section><main class="wrap">' + rest + spPlans(slug) + '</main>';
+  return sitePage(title, body, { desc: desc, css: SALES_CSS });
+}
+
+function salesReport() {
+  const dec = decOffer();
+  const buy = '<div class="buy">' + (dec ? '<span class="offer-flag">December offer &middot; 50% off</span>' : '') + '<span class="tag">Monthly report</span>' +
+    '<div class="amt">' + (dec ? '<span class="was">&pound;20</span>&pound;10' : '&pound;20') + '<span> / month</span></div>' +
+    (dec ? '<p class="offer-note">&pound;10 a month instead of &pound;20, for new sign-ups in December 2026, fixed for 12 months.</p>' : '<p class="muted" style="margin:0">Founding price, fixed for 12 months.</p>') +
+    '<a class="btn" id="buy" href="' + esc(buyHref(reportBuyKey(), 'report')) + '">Buy the monthly report</a>' +
+    '<p class="alt">Prefer yearly? <a href="' + esc(STRIPE_LINKS.report_yearly || '/monthly-report#yearly') + '" style="font-weight:700">' + (dec ? '&pound;100 a year, December offer' : '&pound;200 a year, founding price') + '</a></p>' +
+    '<p class="small"><span>Cancel at any time</span><span>ChatGPT, Gemini, Claude and Perplexity</span><span>New results on the 1st of every month</span></p></div>';
+  const hero = '<p class="eyebrow">Monthly report</p><h1>See where AI puts you, every month</h1><p class="lead">When a captain, shipyard or owner asks ChatGPT for a supplier, it names a shortlist. The monthly report shows whether you are on it, who is named instead, and what each assistant says about you.</p>' +
+    spTicks(['Your rank and AI visibility score, and how it moved', 'Every buyer question, with your result on each assistant', 'Who was named instead of you, and the websites the AI trusts']);
+  const rest = '<section class="sp-sec"><h2>What&rsquo;s in every report</h2><p class="sub">The same buyer questions are asked every month, so movement in your rank is real, not noise.</p>' + spFeat([
+    ['Your rank and score', 'Your place in your category and your AI visibility score out of 100, with the change since last month.'],
+    ['Every buyer question', 'Each question we asked, with whether ChatGPT, Gemini, Claude and Perplexity named you and in what position.'],
+    ['Who was named instead', 'For the questions where you were missing, the brands the assistants put on the shortlist.'],
+    ['What the AI says about you', 'How each assistant describes your company and products, with errors flagged so you can correct them.'],
+    ['The websites the AI trusts', 'The sites each assistant cited in your category, including how often your own site was used.'],
+    ['Your quickest wins', 'The few changes most likely to get you named more often, weighted to ChatGPT because most buyers use it.']]) + '</section>' +
+    '<section class="sp-sec"><h2>Why one check is not enough</h2><p class="sub">From our own 1 December 2026 brokerage run (100 buyer questions, 335 answers):</p>' + SP_RUN_FINDINGS + '</section>' +
+    '<section class="sp-sec"><h2>How it works</h2>' + SP_HOW + SP_PLEDGE + '</section>' +
+    '<section class="sp-sec"><h2>Questions</h2>' + spFaq([
+      ['Which assistants do you check?', 'ChatGPT, Gemini, Claude and Perplexity, each with web search on and no chat history, using the model its free app gives most people. Together they cover about 95% of AI assistant use.'],
+      ['When do I get my report?', 'The questions are asked on the 1st of every month. Before your first report we confirm your category and the competitors you care about.'],
+      (dec ? ['What is the December offer?', 'Sign up for the monthly report in December 2026 and pay &pound;10 a month instead of &pound;20, fixed for 12 months. Prefer to pay yearly? It is &pound;100 for the year instead of &pound;200.'] : ['Is there a yearly price?', 'Yes. The founding price is &pound;200 a year.']),
+      ['Can I cancel?', 'Yes. The monthly report can be cancelled at any time.'],
+      ['Does paying change my place in the league?', 'No. Rankings come only from what the assistants say. You get your own report and help with your gaps, never a place in the table.'],
+      ['I want my own search terms and other countries.', 'That is <a href="/pro">Pro</a>, &pound;79 a month: 100 search terms of your own, paid ChatGPT next to free, and extra markets or languages from &pound;30 a month each.']]) + '</section>' +
+    '<div class="cta-band"><div><h2>Get your first report</h2><p>' + (dec ? 'December offer: &pound;10 a month instead of &pound;20, fixed for 12 months, or &pound;100 a year instead of &pound;200.' : '&pound;20 a month, or &pound;200 a year.') + ' Cancel at any time.</p></div><a class="btn" href="' + esc(buyHref(reportBuyKey(), 'report')) + '">Buy the monthly report</a></div>';
+  return salesShell('monthly-report', 'Monthly AI visibility report for yacht suppliers | YachtingSignals', 'A monthly report showing where your superyacht business ranks in ChatGPT, Gemini, Claude and Perplexity, who is named instead and what the AI says about you.', hero, buy, rest);
+}
+
+function salesPro() {
+  const buy = '<div class="buy"><span class="tag">Pro</span><div class="amt">&pound;79<span> / month</span></div><p class="muted" style="margin:0">For suppliers who want their own search terms tracked.</p>' +
+    '<a class="btn" id="buy" href="' + esc(buyHref('pro', 'pro')) + '">Buy Pro</a>' +
+    '<p class="alt">Extra markets or languages: &pound;30 a month each</p>' +
+    '<p class="small"><span>Everything in the monthly report</span><span>Cancel at any time</span><span>New results on the 1st of every month</span></p></div>';
+  const hero = '<p class="eyebrow">Pro</p><h1>Track the searches your own buyers make</h1><p class="lead">Pro adds your own search terms, paid ChatGPT next to free, and questions asked as a UK and US buyer, in English. Other markets and languages can be added.</p>' +
+    spTicks(['100 search terms of your own: products, models, competitors', 'Every question asked in English, as a UK and US buyer', 'An alert when a competitor overtakes you']);
+  const rest = '<section class="sp-sec"><h2>What Pro adds</h2><p class="sub">Pro includes everything in the <a href="/monthly-report">monthly report</a>, plus:</p>' + spFeat([
+    ['Your own 100 search terms', 'Up to 100 questions and terms you choose: your products, your model names, your competitors. Tracked every month next to the category questions.'],
+    ['Paid ChatGPT next to free', 'The answers from paid ChatGPT shown beside free ChatGPT, so you can see whether the two give buyers a different shortlist.'],
+    ['Other markets and languages', 'Pro asks in English, as a buyer in the UK and the US. Want France, Italy, Germany or the UAE, in their language? &pound;30 a month each.'],
+    ['Competitor alerts', 'An alert when a competitor overtakes you, so you know when the shortlist changes.']]) + '</section>' +
+    '<section class="sp-sec"><h2>Who Pro is for</h2><div class="sp-who"><div class="fc"><h3>Suppliers selling abroad</h3><p>If your buyers are shipyards and owners in several countries, the shortlist they see can differ by market and language.</p></div><div class="fc"><h3>Brands with named products</h3><p>If buyers search for your model names or compare you by name with a competitor, your own terms show what the AI says.</p></div><div class="fc"><h3>Busy categories</h3><p>If competitors move in and out of the shortlist, alerts tell you when someone overtakes you.</p></div></div></section>' +
+    '<section class="sp-sec"><h2>Why it matters</h2><p class="sub">From our own 1 December 2026 brokerage run (100 buyer questions, 335 answers):</p>' + SP_RUN_FINDINGS + '</section>' +
+    '<section class="sp-sec"><h2>How it works</h2>' + SP_HOW + SP_PLEDGE + '</section>' +
+    '<section class="sp-sec"><h2>Questions</h2>' + spFaq([
+      ['How do we choose my 100 search terms?', 'We agree them with you before the first run: your products, models and competitors, and the way your buyers phrase their questions.'],
+      ['Which markets are included?', 'The UK and the US, in English. Each extra market or language is &pound;30 a month.'],
+      ['Can I cancel?', 'Yes. Pro can be cancelled at any time.'],
+      ['Does paying change my place in the league?', 'No. Rankings come only from what the assistants say.'],
+      ['Is there a smaller option?', 'Yes. The <a href="/monthly-report">monthly report</a> covers your category questions on all four assistants' + (decOffer() ? ', and is &pound;10 a month in December.' : ' for &pound;20 a month.')]]) + '</section>' +
+    '<div class="cta-band"><div><h2>Start Pro</h2><p>&pound;79 a month. Extra markets or languages &pound;30 a month each. Cancel at any time.</p></div><a class="btn" href="' + esc(buyHref('pro', 'pro')) + '">Buy Pro</a></div>';
+  return salesShell('pro', 'Pro AI visibility tracking for yacht suppliers | YachtingSignals', 'Pro, 79 pounds a month: track your own 100 search terms, paid and free ChatGPT, UK and US buyers in English, with alerts when a competitor overtakes you.', hero, buy, rest);
+}
+
+function salesFix() {
+  const buy = '<div class="buy"><span class="tag" style="color:var(--coral)">Visibility fix</span><div class="amt">&pound;250<span> one-off</span></div><p class="muted" style="margin:0">For one buyer question where AI leaves you out.</p>' +
+    '<a class="btn" id="buy" href="' + esc(buyHref('fix', 'fix')) + '">Buy the visibility fix</a>' +
+    '<p class="small"><span>One payment, no subscription</span><span>One page rewritten, ready to paste</span><span>Re-checked on the next two monthly runs</span></p></div>';
+  const hero = '<p class="eyebrow">Visibility fix</p><h1>AI doesn&rsquo;t name you for a question that matters? We fix that page.</h1><p class="lead">Pick one buyer question. We fix the one page that should answer it. Next month&rsquo;s report shows if it worked.</p>' +
+    spTicks(['One named buyer question, like &ldquo;best stabilisers for a 40m yacht&rdquo;', 'The page that should answer it, rewritten and ready to paste', 'The sites AI cites for that question, and how to get on them']);
+  const rest = '<section class="sp-sec"><h2>What you get</h2>' + spFeat([
+    ['The question you are missing from', 'One buyer question where rivals are named and you are not, with who AI names instead.'],
+    ['That one page, fixed', 'The page rewritten to say plainly what you do, for which yachts, in the words buyers use.'],
+    ['Where AI looks for the answer', 'The sites the assistants cited for that question, and how to get listed on them.'],
+    ['Proof, not promises', 'We ask the question again on the next two monthly runs and show what moved.']]) + '</section>' +
+    '<section class="sp-sec"><h2>Why your own pages matter</h2><p class="sub">From our own 1 December 2026 brokerage run (100 buyer questions, 335 answers):</p><div class="sp-who"><p class="quote"><b>ChatGPT reads your own website.</b> Its six most-cited sources were the brokers&rsquo; own sites, led by Fraser and Burgess. What your pages say is what the biggest assistant repeats.</p><p class="quote"><b>Where the buyer is changes the answer.</b> Denison Yachting was 9th overall but named first 11 times, including by three assistants for Fort Lauderdale.</p></div></section>' +
+    '<section class="sp-sec"><h2>How it works</h2><div class="grid steps" style="margin-top:18px">' +
+    '<div><div class="step">1 &middot; Pick the question</div><p style="color:var(--body)">One question where AI names your rivals, not you. We help you choose.</p></div>' +
+    '<div><div class="step">2 &middot; Fix the page</div><p style="color:var(--body)">You get the page rewritten, ready to paste, plus the sites to approach.</p></div>' +
+    '<div><div class="step">3 &middot; Measure</div><p style="color:var(--body)">Next month&rsquo;s report shows if it worked.</p></div></div>' +
+    '<div class="pledge"><b>An honest promise.</b> The fix promises the work and an honest measurement, not a ranking: assistants change, and new text can take one or two monthly runs to be picked up.</div></section>' +
+    '<section class="sp-sec"><h2>Questions</h2>' + spFaq([
+      ['Which question do you fix?', 'One you choose, where AI names your rivals and not you. Not sure which? We suggest the one closest to a sale.'],
+      ['Do I need the monthly report first?', 'No. We re-check your question on the next two monthly runs. The <a href="/monthly-report">monthly report</a> then tracks every question.'],
+      ['Who makes the changes on my website?', 'You or your web team. We write the page ready to paste.'],
+      ['Can you guarantee I will be named?', 'No. Nobody can promise what an assistant will say. We promise the work and an honest re-check.'],
+      ['Is it a subscription?', 'No. It is a one-off payment of &pound;250.']]) + '</section>' +
+    '<div class="cta-band"><div><h2>Fix the question that costs you work</h2><p>&pound;250, one-off. Next month&rsquo;s report shows if it worked.</p></div><a class="btn" href="' + esc(buyHref('fix', 'fix')) + '">Buy the visibility fix</a></div>';
+  return salesShell('visibility-fix', 'Visibility fix: get named for the buyer question you miss | YachtingSignals', 'AI does not name you for a buyer question that matters? For a one-off 250 pounds we fix the one page that should answer it, and the next monthly runs show if it worked.', hero, buy, rest);
+}
+// =================== END SERVICE SALES PAGES ===================
+
+// =================== PRICE COMPARISON (added 5 Dec 2026) ===================
+// Competitor prices checked on each provider's own pricing page on CMP_CHECKED. Re-check before changing.
+const CMP_CHECKED = '5 December 2026';
+const CMP_CSS = '.q3{background:#fff;border:2px solid var(--line);border-left:5px solid var(--sea);border-radius:16px;padding:20px 24px}.q3 h3{margin:0 0 10px;font-size:19px}.q3 ol{margin:0 0 12px;padding-left:22px;color:var(--body)}.q3 li{margin:6px 0}.q3 p{margin:0;color:var(--body)}' +
+  'table.cmp tr.us td{background:var(--mist)}table.cmp td{vertical-align:top}table.cmp td:first-child{font-weight:700;white-space:nowrap}table.cmpf{min-width:960px;font-size:14px}.cmp-src{font-size:14px;color:var(--muted)}.cmp-src a{color:var(--muted)}';
+// q3Box(): '3 questions to ask any AI visibility provider' box, PARKED 5 Dec 2026 (ali found it unclear); not shown anywhere.
+function q3Box() {
+  return '<div class="q3"><h3>3 questions to ask any AI visibility provider</h3><ol><li>Which of my pages does AI cite today?</li><li>Which placements actually got cited?</li><li>How often am I named against my top 3 rivals?</li></ol><p>Our league data answers all three. <a href="/check" style="font-weight:700">Try the free check</a></p></div>';
+}
+function cmpReportPrice() { return decOffer() ? '&pound;10/mo in December (then &pound;20)' : '&pound;20/mo'; }
+function homeCompare() {
+  const rows = [
+    ['YachtingSignals', 'Report ' + cmpReportPrice() + ' &middot; Pro &pound;79/mo &middot; Fix &pound;250', '<b>Up to 100 per category.</b> Pro adds 100 of your own', 'We do, with your input'],
+    ['Otterly.AI', '$29/mo', '15', 'You'],
+    ['Peec AI', '$95/mo', '50', 'You'],
+    ['Semrush AI Visibility', '$99/mo', '25', 'You'],
+    ['BeFound.ai', '$394/mo', 'Not stated', 'They do'],
+    ['Carl Henry Global aiVIP', '&euro;495 fix to &euro;4,950 sprint', 'Not stated', 'Not stated'],
+    ['GEO agencies', 'About $500&ndash;5,000/mo', 'Varies', 'The agency']];
+  return '<section class="s" id="compare"><style>' + CMP_CSS + '</style><h2>How we compare on price</h2><p style="color:var(--body);max-width:760px">Up to 100 yachting buyer questions per category, written for you. Tools at this price track 15&ndash;50, and you write them.</p>' +
+    '<div class="card" style="padding:18px;margin-top:18px"><div class="tbl"><table class="lg cmp"><thead><tr><th>Provider</th><th>Price from</th><th>Questions tracked</th><th>Who writes them</th></tr></thead><tbody>' +
+    rows.map(function (r, i) { return '<tr' + (i === 0 ? ' class="us"' : '') + '>' + r.map(function (c) { return '<td>' + c + '</td>'; }).join('') + '</tr>'; }).join('') +
+    '</tbody></table></div></div><p class="muted" style="margin-top:12px">Entry plans. List prices from each provider&rsquo;s own site, checked ' + CMP_CHECKED + '.</p>' +
+    '<p style="margin-top:14px"><a class="btn" href="/compare">See the full comparison</a></p></section>';
+}
+function comparePage() {
+  const rows = [
+    ['YachtingSignals', 'Yachting AI visibility reports, plus a one-off fix', 'Free check. Monthly report ' + cmpReportPrice() + '. Pro &pound;79/mo (100 prompts), extra markets &pound;30/mo each. Fix &pound;250 one-off.', 'We write the questions, with your input.', 'ChatGPT, Gemini, Claude, Perplexity. Monthly.', 'Yes. A public monthly league per category.', 'Yes, as a service.'],
+    ['Otterly.AI', 'Self-serve tracking tool', 'Lite $29/mo (15 prompts). Standard $189 (100). Premium $489 (400).', 'You', 'You pick the engines. More engines means fewer prompts.', 'No', 'No'],
+    ['Peec AI', 'Self-serve tracking tool', 'Starter $95/mo (50 prompts). Pro $245 (150). Advanced $495 (350).', 'You', '3 engines from a list of 9. Claude is not on the list below Enterprise.', 'No', 'No'],
+    ['Semrush AI Visibility Toolkit', 'Tracking inside an SEO suite', '$99/mo (25 prompts). 50 more prompts $60/mo.', 'You', 'ChatGPT and Google AI Mode for prompt tracking.', 'No', 'No'],
+    ['Ahrefs Brand Radar', 'AI tracking add-on to an SEO suite', 'Ahrefs plan from $129/mo, plus Brand Radar AI from $199/mo. Own-prompt packs from $50/mo.', 'Ahrefs data, plus your own prompts in the packs', 'Google, ChatGPT, Gemini, Perplexity, Claude', 'No', 'No'],
+    ['Profound', 'Enterprise tracking platform', 'Custom quote. Its $399 and $499 plans closed to new customers in September 2026.', 'You, with their team', 'Up to 10 engines', 'No', 'Not as a listed plan'],
+    ['BeFound.ai', 'Done-for-you service, any industry', '$394/mo or $3,940/yr.', 'They do, for your type of business', 'ChatGPT, Gemini, Perplexity, Claude. Daily.', 'No marine focus stated', 'Yes: 16 AI-written articles a month and technical site fixes'],
+    ['Carl Henry Global aiVIP', 'AI visibility consultancy with a yachting offer', 'Free scan. Fix from &euro;495. Toolkits from &euro;750&ndash;995. 30-day sprint &euro;2,500. 90-day sprint &euro;4,950.', 'Not stated', 'Not stated', 'Yes, a yachting page', 'Yes: fixes, toolkits and sprints'],
+    ['GEO agencies', 'Done-for-you retainers', 'About $500&ndash;5,000/mo for small businesses, often with a 3&ndash;6 month minimum.', 'The agency', 'Varies', 'Rarely', 'Yes: content and outreach']];
+  const hero = '<p class="eyebrow">Compare</p><h1>How YachtingSignals compares on price and service</h1><p class="lead">Tracking tools make you write the questions. Agencies charge thousands. Here is who does what, and for how much.</p><p class="muted">Prices checked on each provider&rsquo;s own site on ' + CMP_CHECKED + '.</p>';
+  const li = function (a) { return '<ul class="sp-ticks">' + a.map(function (t) { return '<li>' + t + '</li>'; }).join('') + '</ul>'; };
+  const body = '<section class="sp-hero"><div class="in"><div class="sp-l"><p class="sp-crumb"><a href="/">Home</a> &rsaquo; <a href="/#pricing">Pricing</a> &rsaquo; Compare</p>' + hero + '</div></div></section><main class="wrap">' +
+    '<section class="sp-sec"><h2>Side by side</h2><div class="card" style="padding:18px"><div class="tbl"><table class="lg cmp cmpf"><thead><tr><th>Provider</th><th>What it is</th><th>Price</th><th>Who writes the questions</th><th>Assistants covered</th><th>Yachting-specific</th><th>Fix work included</th></tr></thead><tbody>' +
+    rows.map(function (r, i) { return '<tr' + (i === 0 ? ' class="us"' : '') + '>' + r.map(function (c) { return '<td>' + c + '</td>'; }).join('') + '</tr>'; }).join('') +
+    '</tbody></table></div></div></section>' +
+    '<section class="sp-sec"><h2>How we compared</h2>' + li(['List prices before tax, monthly billing, in each provider&rsquo;s own currency.', 'Read from each provider&rsquo;s own pricing page on ' + CMP_CHECKED + '. Agency ranges come from published pricing guides.', 'What you get at each price, not every add-on.', 'Prices change often. Check the provider&rsquo;s site before you buy.']) + '</section>' +
+    '<section class="sp-sec"><h2>Where we are different</h2>' + li(['No setup. Buyer questions written for each superyacht category.', 'Your rivals are already in the table, so you see who took your place.', 'The yachting sites AI trusts, listed for your category.', 'Small-business price. Monthly plans cancel any time.', 'All four main assistants on every question, no per-engine add-ons.']) + '</section>' +
+    '<section class="sp-sec"><h2>Sources</h2><p class="cmp-src">' + [['Otterly.AI', 'https://otterly.ai/pricing'], ['Peec AI', 'https://peec.ai/pricing'], ['Semrush', 'https://www.semrush.com/kb/1493-ai-visibility-toolkit'], ['Ahrefs', 'https://ahrefs.com/pricing'], ['Profound', 'https://www.tryprofound.com/pricing'], ['BeFound.ai', 'https://www.befound.ai/pricing'], ['Carl Henry Global aiVIP', 'https://carlhenryglobal.com/en/aivip/ai-visibility-yachting'], ['Agency pricing guide (Nutshell)', 'https://www.nutshell.com/blog/geo-costs']].map(function (s) { return '<a href="' + s[1] + '" rel="nofollow noopener" target="_blank">' + s[0] + '</a>'; }).join(' &middot; ') + '</p></section>' +
+    '<section class="sp-sec" id="start" style="scroll-margin-top:20px"><h2>Get started</h2><p class="sub">Pick a service. We reply with the next step, usually the same day.</p><div style="max-width:640px">' +
+    '<form method="post" action="/start" class="card" style="position:relative">' + HP +
+    '<label for="c-plan">Which service?</label><select id="c-plan" name="plan"><option value="report">Monthly report, ' + cmpReportPrice() + '</option><option value="pro">Pro, &pound;79/mo</option><option value="fix">Visibility fix, &pound;250</option><option value="unsure">Not sure yet</option></select>' +
+    '<label for="c-company">Company name</label><input id="c-company" name="company" required maxlength="80" autocomplete="organization"><label for="c-email">Work email</label><input id="c-email" name="email" type="email" required maxlength="120" autocomplete="email"><label for="c-website">Website</label><input id="c-website" name="website" maxlength="120" placeholder="example.com"><label for="c-note">Anything we should know? (optional)</label><textarea id="c-note" name="note" rows="3" maxlength="600"></textarea><button type="submit">Get started</button></form>' +
+    '<p class="muted">Nothing is charged until you pay a link we send. Want to look first? <a href="/check">Run the free check</a>.</p></div></section>' +
+    
+    '<div class="cta-band"><div><h2>See where AI puts you</h2><p>Free: 3 buyer questions on ChatGPT, in about a minute.</p></div><a class="btn" href="/check">Run the free check</a></div>' + spPlans('') + '</main>';
+  return sitePage('AI visibility tools compared for yacht suppliers | YachtingSignals', body, { desc: 'YachtingSignals compared with Otterly, Peec AI, Semrush, Ahrefs, Profound, BeFound.ai, Carl Henry Global aiVIP and GEO agencies on price and service. Prices checked ' + CMP_CHECKED + '.', css: SALES_CSS + CMP_CSS });
+}
+// =================== END PRICE COMPARISON ===================
+
 const PLANS = {
-  report: { name: 'Monthly report', price: '&pound;20 a month', head: 'Get the monthly report', line: 'Every month: your rank and AI visibility score, every buyer question with your result on each assistant, the websites each one trusts, and how it describes you. Founding price &pound;20 a month, fixed for 12 months, or &pound;200 a year.', cta: 'Request the monthly report' },
-  pro: { name: 'Pro', price: '&pound;59 a month', head: 'Get Pro', line: 'Everything in the monthly report, plus 50 search terms of your own, paid ChatGPT shown next to free, and testing from up to 5 markets in the local language.', cta: 'Request Pro' },
-  fix: { name: 'Visibility fix', price: '&pound;250 one-off', head: 'Book the visibility fix', line: 'Your 3 biggest gaps, ready-to-paste text for your own website, edits written for up to 3 of your existing pages, the websites to get listed on, and re-checks after 30 and 60 days.', cta: 'Book the fix' }
+  report: { name: 'Monthly report', get price() { return decOffer() ? '&pound;10 a month, December offer' : '&pound;20 a month'; }, head: 'Get the monthly report', get line() { return 'Every month: your rank and AI visibility score, every buyer question with your result on each assistant, the websites each one trusts, and how it describes you. ' + (decOffer() ? 'December offer for new sign-ups: &pound;10 a month instead of &pound;20, fixed for 12 months, or &pound;100 a year instead of &pound;200.' : 'Founding price &pound;20 a month, fixed for 12 months, or &pound;200 a year.'); }, cta: 'Request the monthly report' },
+  pro: { name: 'Pro', price: '&pound;79 a month', head: 'Get Pro', line: 'Everything in the monthly report, plus 100 search terms of your own, paid ChatGPT shown next to free, and questions asked as a UK and US buyer in English. Extra markets or languages: &pound;30 a month each.', cta: 'Request Pro' },
+  unsure: { name: 'Not sure yet', price: '', head: 'Get started', line: '', cta: 'Get started' },
+  fix: { name: 'Visibility fix', price: '&pound;250 one-off', head: 'Book the visibility fix', line: 'One buyer question where AI names your rivals and not you. We fix the page that should answer it, list the sites to get on, and re-check it on the next two monthly runs.', cta: 'Book the fix' }
 };
 const HP = '<div class="hp" aria-hidden="true"><label for="hp">Leave this empty</label><input id="hp" name="hp" tabindex="-1" autocomplete="off"></div>';
 function planPage(planKey, msg) {
+  const k = PLANS[planKey] ? planKey : 'report';
+  SP_MSG = msg || ''; let res; try { res = k === 'pro' ? salesPro() : k === 'fix' ? salesFix() : salesReport(); } finally { SP_MSG = ''; }
+  return res;
+}
+function planPageOld(planKey, msg) {
   const k = PLANS[planKey] ? planKey : 'report', p = PLANS[k];
   const h = '<p class="eyebrow">' + p.name + ' &middot; ' + p.price + '</p><h1>' + p.head + '</h1><p class="lead">' + p.line + '</p>' + (msg ? '<p class="err">' + esc(msg) + '</p>' : '') +
     '<form method="post" action="/start" class="card" style="position:relative"><input type="hidden" name="plan" value="' + k + '">' + HP +
@@ -616,7 +898,7 @@ async function planPost(req, env) {
   const f = await req.formData();
   const k = String(f.get('plan') || ''); if (!PLANS[k]) return planPage('report', 'Please choose a plan.');
   if (String(f.get('hp') || '')) return sitePage('Thank you', '<main class="narrow"><h1>Thank you</h1></main>', { noindex: true });
-  const company = String(f.get('company') || '').trim().slice(0, 80), email = String(f.get('email') || '').trim().slice(0, 120), website = String(f.get('website') || '').trim().slice(0, 120), note = String(f.get('note') || '').trim().slice(0, 600);
+  const company = String(f.get('company') || '').trim().slice(0, 80), email = String(f.get('email') || '').trim().slice(0, 120), website = String(f.get('website') || '').trim().slice(0, 120), note = ((k === 'report' && f.get('billing') ? 'Billing: ' + (String(f.get('billing')) === 'yearly' ? 'yearly' : 'monthly') + '. ' : '') + String(f.get('note') || '').trim()).slice(0, 640);
   if (company.length < 2 || !CK_EMAIL.test(email)) return planPage(k, 'Please enter your company name and a valid email address.');
   const ip = await ipHash(req);
   const n = (await env.DB.prepare("SELECT COUNT(*) AS n FROM leads WHERE ip = ? AND created_at > datetime('now','-1 day')").bind(ip).first()).n;
@@ -633,8 +915,24 @@ function privacyPage() {
   return sitePage('Privacy | YachtingSignals', '<main class="narrow">' + h + '</main>');
 }
 function stat(n, t) { return '<div class="stat"><div class="n">' + n + '</div><div class="t">' + t + '</div></div>'; }
+// Homepage "AI recommends" articles section (3 Dec 2026). One button per live ai-recommends-<league> article, in league order; new ones appear when published.
+async function recommendsSection(env, live) {
+  let rows = [];
+  try { rows = (await env.DB.prepare("SELECT slug, substr(COALESCE(updated_at, published_at), 1, 10) AS d FROM articles WHERE status = 'live' AND (slug LIKE 'ai-recommends-%' OR slug = 'ai-cited-sources-superyacht')").all()).results; } catch (e) { return ''; }
+  const have = {}; for (const r of rows) have[r.slug] = 1;
+  const btn = function (slug, label) { return '<a href="/insights/' + esc(slug) + '">' + esc(label) + ' <span aria-hidden="true">&rarr;</span></a>'; };
+  let b = ''; const done = {};
+  for (const c of live) { const sl = 'ai-recommends-' + c.id; if (have[sl]) { b += btn(sl, c.name); done[sl] = 1; } }
+  for (const r of rows) if (!done[r.slug] && r.slug.indexOf('ai-recommends-') === 0) { const x = r.slug.slice(14).replace(/-/g, ' '); b += btn(r.slug, x.charAt(0).toUpperCase() + x.slice(1)); }
+  if (!b) return '';
+  let mx = ''; for (const r of rows) if (r.d && r.d > mx) mx = r.d;
+  const MON = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+  const upd = mx ? Number(mx.slice(8, 10)) + ' ' + MON[Number(mx.slice(5, 7)) - 1] + ' ' + mx.slice(0, 4) : '';
+  if (have['ai-cited-sources-superyacht']) b += btn('ai-cited-sources-superyacht', 'Websites AI trusts');
+  return '<section class="s" id="ai-recommends"><p class="eyebrow">Insights</p><h2>What AI recommends in each category</h2><p style="color:var(--body);max-width:760px">The AI verdict on every category: who is winning, who is missing and why. See where you stand before your competitors do.</p><p class="muted" style="margin:0">Updated monthly' + (upd ? '. Latest: ' + upd : '') + '.</p><div class="sect" style="margin-top:18px">' + b + '</div><p style="margin:16px 0 0"><a href="/insights" style="font-weight:700">All insights &rarr;</a></p></section>';
+}
 async function homePage(env, url) {
-  const cat = 'stabilisers';
+  const cat = 'brokerage'; const catLabel = 'brokerage and charter';
   const last = await publicRun(env, cat);
   const d = last ? await leagueData(env, last.id) : null;
   const es = d ? engList(d) : [], nE = es.length, nQ = d ? await nQuestions(env, last.id) : 0;
@@ -644,9 +942,9 @@ async function homePage(env, url) {
   if (live.length) h += '<p class="eyebrow" style="margin:28px 0 10px;font-size:12px">This month&rsquo;s league tables</p><div class="sect">' + live.map(function (c) { return '<a href="/league/' + esc(c.id) + '">' + esc(c.name) + ' <span aria-hidden="true">&rarr;</span></a>'; }).join('') + '</div>';
   h += '<p style="margin:22px 0 0"><a href="#check" style="font-weight:700">Is your company on the list? Run a free check &rarr;</a></p></div><div class="hero-r">' +
     '<div class="demo"><div class="bar0"><i></i><i></i><i></i><span>ChatGPT</span></div><div class="body">' +
-    '<div class="bub q">Which gyro stabiliser manufacturers can supply units large enough for a 60m superyacht?</div>' +
-    '<div class="ans"><div class="who"><span class="dot"></span>ChatGPT</div><ol><li><b>1</b>VEEM</li><li><b>2</b>GyroMarine</li><li><b>3</b>Mitsubishi ARG</li><li><b>4</b>Seakeeper</li><li class="more">+ 5 more named</li></ol><a class="you" href="#check"><b>?</b>Where is your brand? Check free &rarr;</a></div></div>' +
-    '<div class="cap">Real answer from free ChatGPT, web search on, 18 November 2026. We ask questions like this every month and score who gets named.</div></div>';
+    '<div class="bub q">Who are the best superyacht brokers in Monaco?</div>' +
+    '<div class="ans"><div class="who"><span class="dot"></span>ChatGPT</div><ol><li><b>1</b>Burgess</li><li><b>2</b>Edmiston</li><li><b>3</b>Camper &amp; Nicholsons</li><li><b>4</b>Y.CO</li><li class="more">+ 5 more named</li></ol><a class="you" href="#check"><b>?</b>Where is your brand? Check free &rarr;</a></div></div>' +
+    '<div class="cap">Real answer from free ChatGPT, web search on, 1 December 2026. We ask questions like this every month and score who gets named.</div></div>';
   h += '</div></div></section><div class="wrap">';
   if (d && nE > 1) {
     const agree = (await env.DB.prepare("SELECT COUNT(*) AS n FROM (SELECT a.prompt_id FROM mentions m JOIN answers a ON a.id = m.answer_id WHERE m.run_id = ? AND m.position = 1 AND m.brand_id IS NOT NULL GROUP BY a.prompt_id HAVING COUNT(DISTINCT a.engine) = ? AND COUNT(DISTINCT m.brand_id) = 1)").bind(last.id, nE).first()).n;
@@ -656,22 +954,24 @@ async function homePage(env, url) {
     h += '<div class="card stats grid4" style="padding:24px 28px">' + stat(agree + ' of ' + nQ, 'buyer questions where ' + all + ' assistants named the same brand first') + (lead ? stat((lead.firsts || 0) + ' of ' + d.tot, 'answers name ' + esc(lead.name) + ' first. Being listed is not being recommended') : '') + stat(String(shared), 'websites trusted by ' + all + ' assistants. Each one reads different sources') + stat('1st', 'of every month: the same questions, asked again, so movement is real') + '</div>';
   }
   if (d) {
-    h += '<section class="s card" id="league" style="padding:30px"><div style="display:flex;flex-wrap:wrap;gap:4px 24px;justify-content:space-between;align-items:baseline"><h2>Who the AI assistants recommend: stabilisers</h2><span class="muted">Run ' + fmtDate(d.run.created_at) + ' &middot; ' + nQ + ' buyer questions &middot; ' + d.tot + ' answers</span></div><p style="color:var(--body);max-width:780px">Ranked by AI visibility score: how often each assistant names the brand, weighted by how many people use that assistant. The columns on the right show how many answers named it on each one.</p>' + pubTable(d, 10) + '<p style="margin:14px 0 0"><a href="/league/stabilisers" style="font-weight:700">Full league and method</a> &middot; ' + live.filter(function (c) { return c.id !== cat; }).map(function (c, i) { return '<a href="/league/' + esc(c.id) + '" style="font-weight:700">' + (i === 0 ? 'Also live: ' : '') + esc(c.name.toLowerCase()) + '</a> &middot; '; }).join('') + '<a href="/league">All leagues</a></p></section>';
+    h += '<section class="s card" id="league" style="padding:30px"><div style="display:flex;flex-wrap:wrap;gap:4px 24px;justify-content:space-between;align-items:baseline"><h2>Who the AI assistants recommend: ' + catLabel + '</h2><span class="muted">Run ' + fmtDate(d.run.created_at) + ' &middot; ' + nQ + ' buyer questions &middot; ' + d.tot + ' answers</span></div><p style="color:var(--body);max-width:780px">Ranked by AI visibility score: how often each assistant names the brand, weighted by how many people use that assistant. The columns on the right show how many answers named it on each one.</p>' + pubTable(d, 10) + '<p style="margin:14px 0 0"><a href="/league/' + cat + '" style="font-weight:700">Full league and method</a> &middot; ' + live.filter(function (c) { return c.id !== cat; }).map(function (c, i) { return '<a href="/league/' + esc(c.id) + '" style="font-weight:700">' + (i === 0 ? 'Also live: ' : '') + esc(c.name.toLowerCase()) + '</a> &middot; '; }).join('') + '<a href="/league">All leagues</a></p></section>';
   }
-  h += '<section class="s"><h2>What the November 2026 run showed</h2><div class="grid" style="margin-top:18px">' +
-    '<div class="card" style="margin:0"><h3>Each assistant tells a different story</h3><p style="color:var(--body);margin:0">Humphree is named in 16 of 20 Claude answers but 7 on ChatGPT, the assistant most buyers use. Checking one assistant gives you only part of the picture.</p></div>' +
-    '<div class="card" style="margin:0"><h3>ChatGPT reads your own website</h3><p style="color:var(--body);margin:0">ChatGPT&rsquo;s most-cited sources are the makers&rsquo; own sites. Claude leans on trade press, Gemini on YouTube. What your pages say is what the biggest assistant repeats.</p></div>' +
-    '<div class="card" style="margin:0"><h3>The AI decides what size of yacht you suit</h3><p style="color:var(--body);margin:0">One well-known gyro brand is repeatedly placed on smaller yachts, citing its own sizing page. That keeps it off larger-yacht shortlists.</p></div></div></section>';
+  h += '<section class="s"><h2>What the December 2026 brokerage run showed</h2><div class="grid" style="margin-top:18px">' +
+    '<div class="card" style="margin:0"><h3>Each assistant tells a different story</h3><p style="color:var(--body);margin:0">Y.CO is named in 20 of 35 Claude answers but only 16 of 100 on ChatGPT, the assistant most buyers use. Checking one assistant gives you only part of the picture.</p></div>' +
+    '<div class="card" style="margin:0"><h3>ChatGPT reads your own website</h3><p style="color:var(--body);margin:0">ChatGPT&rsquo;s six most-cited sources are the brokers&rsquo; own sites, led by Fraser and Burgess. Claude&rsquo;s top sources are Wikipedia and yachtsforkings.com, Gemini&rsquo;s is yachtmann.com. What your pages say is what the biggest assistant repeats.</p></div>' +
+    '<div class="card" style="margin:0"><h3>Where the buyer is changes the answer</h3><p style="color:var(--body);margin:0">Denison Yachting is 9th overall but named first 11 times, including by three assistants for Fort Lauderdale. Ask ChatGPT for boutique Monaco brokers and none of the top 10 appear.</p></div></div></section>';
+  h += await recommendsSection(env, live);
   h += '<section class="s" id="how"><h2>How it works</h2><div class="grid steps" style="margin-top:18px">' +
     '<div><div class="step">1 &middot; Ask</div><p style="color:var(--body)">On the 1st of each month, the same set of buyer questions in each category goes to the main AI assistants, with web search on and no chat history.</p></div>' +
     '<div><div class="step">2 &middot; Record</div><p style="color:var(--body)">Every brand named is recorded in order, with every website the assistant cited. Each assistant runs on the model its free app gives most people.</p></div>' +
     '<div><div class="step">3 &middot; Score</div><p style="color:var(--body)">Brands are scored out of 100, weighted by real use: ChatGPT 71%, Gemini 19%, Claude 7%, Perplexity 3%. Together these cover about 95% of AI assistant use.</p></div></div>' +
     '<div class="pledge"><b>Nobody pays to be in the league.</b> Rankings come only from what the assistants say. Paying customers get their own report and help with their gaps, never a place in the table.</div></section>';
   h += '<section class="s" id="pricing"><h2>Simple pricing</h2><p style="color:var(--body);max-width:760px">Not sure yet? <a href="#check" style="font-weight:700">Start with the free check</a>. The monthly plans can be cancelled at any time.</p><div class="grid" style="margin-top:22px;align-items:stretch">' +
-    '<div class="card price feat"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span class="tag">Monthly report</span><span class="badge">Start here</span></div><div class="amt">&pound;20<span> / month</span></div><p class="muted" style="margin:0">Founding price, fixed for 12 months. Or &pound;200 a year.</p><ul><li>Monthly buyer questions on ChatGPT, Gemini, Claude and Perplexity</li><li>Your rank, AI visibility score and movement</li><li>Every answer, with your result on each assistant</li><li>The websites each assistant trusts in your category</li><li>How each assistant describes you, with errors flagged</li></ul><a class="btn" href="/start?plan=report">Get the monthly report</a></div>' +
-    '<div class="card price pro"><span class="tag">Pro</span><div class="amt">&pound;59<span> / month</span></div><p class="muted" style="margin:0">For suppliers selling across several markets.</p><ul><li>Everything in the monthly report</li><li>50 search terms of your own: products, models, competitors</li><li>Paid ChatGPT shown next to free</li><li>Testing from up to 5 markets, in the local language</li><li>An alert when a competitor overtakes you</li></ul><a class="btn" href="/start?plan=pro">Get Pro</a></div>' +
-    '<div class="card price fix"><span class="tag">Visibility fix</span><div class="amt">&pound;250<span> one-off</span></div><p class="muted" style="margin:0">For suppliers missing from answers that matter.</p><ul><li>Your 3 biggest gaps, weighted to ChatGPT</li><li>Ready-to-paste text for your own website</li><li>Edits written for up to 3 of your existing pages</li><li>The websites to get listed on, and how</li><li>Re-checks after 30 and 60 days to show what changed</li></ul><a class="btn" href="/start?plan=fix">Book the fix</a></div></div>' +
+    '<div class="card price feat"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span class="tag">Monthly report</span>' + (decOffer() ? '<span class="badge" style="background:#A8462C;color:#fff">December: 50% off</span>' : '<span class="badge">Start here</span>') + '</div>' + (decOffer() ? '<div class="amt"><span style="font-family:Fraunces,Georgia,serif;font-size:24px;text-decoration:line-through;color:#C9DAE2;font-weight:700;margin-right:8px">&pound;20</span>&pound;10<span> / month</span></div><p style="margin:0;font-weight:800">December offer: 50% off for new sign-ups, fixed for 12 months. Or &pound;100 a year (was &pound;200).</p>' : '<div class="amt">&pound;20<span> / month</span></div><p class="muted" style="margin:0">Founding price, fixed for 12 months. Or &pound;200 a year.</p>') + '<ul><li>Monthly buyer questions on ChatGPT, Gemini, Claude and Perplexity</li><li>Your rank, AI visibility score and movement</li><li>Every answer, with your result on each assistant</li><li>The websites each assistant trusts in your category</li><li>How each assistant describes you, with errors flagged</li></ul><a class="btn" href="/monthly-report">See the monthly report</a></div>' +
+    '<div class="card price pro"><span class="tag">Pro</span><div class="amt">&pound;79<span> / month</span></div><p class="muted" style="margin:0">For suppliers who want their own search terms tracked.</p><ul><li>Everything in the monthly report</li><li>100 search terms of your own: products, models, competitors</li><li>Paid ChatGPT shown next to free</li><li>UK and US buyers, in English. Extra markets or languages &pound;30/month each</li><li>An alert when a competitor overtakes you</li></ul><a class="btn" href="/pro">See Pro</a></div>' +
+    '<div class="card price fix"><span class="tag">Visibility fix</span><div class="amt">&pound;250<span> one-off</span></div><p class="muted" style="margin:0">For one buyer question where AI leaves you out.</p><ul><li>One buyer question where AI names rivals, not you</li><li>The page that should answer it, rewritten and ready to paste</li><li>The sites AI cites for that question, and how to get on them</li><li>Next month&rsquo;s report shows if it worked</li></ul><a class="btn" href="/visibility-fix">See the fix</a></div></div>' +
     '<p class="muted" style="margin-top:16px">The fix promises the work and an honest measurement, not a ranking: assistants change, and new text can take one or two monthly runs to be picked up.</p></section>';
+  h += homeCompare();
   h += '<section class="s card" id="check" style="padding:30px"><div style="display:flex;flex-wrap:wrap;gap:20px 40px"><div style="flex:1 1 280px"><h2 style="font-size:28px">Free check: does ChatGPT recommend you?</h2><p style="color:var(--body);margin:0">We ask free ChatGPT 3 buyer questions about what you sell, with web search on, and show you whether you are named. About a minute. No sign-up, no card.</p></div>' +
     '<form method="post" action="/check" style="flex:2 1 420px"><div class="row"><div><label for="hc-company">Company name</label><input id="hc-company" name="company" required maxlength="80" autocomplete="organization"></div><div><label for="hc-product">What you sell</label><input id="hc-product" name="product" required maxlength="80" placeholder="e.g. gyro stabilisers"></div></div>' +
     '<div class="row"><div><label for="hc-website">Website (optional)</label><input id="hc-website" name="website" maxlength="120" placeholder="example.com"></div><div style="flex:0 0 auto;margin-top:12px"><button type="submit">Run my free check</button></div></div></form></div></section>';
@@ -680,14 +980,14 @@ async function homePage(env, url) {
     '<details><summary>Why these assistants?</summary><p>ChatGPT, Gemini, Claude and Perplexity together cover about 95% of AI assistant use. Microsoft Copilot has no public way to run these questions, so it is left out, and Gemini stands in for Google&rsquo;s AI Overviews.</p></details>' +
     '<details><summary>Why do results move from month to month?</summary><p>Assistants search the web fresh each time and their models change. The report records the model behind every answer and only treats a movement as real once it holds for two months.</p></details>' +
     '<details><summary>Can I pay to move up the league?</summary><p>No. The league shows only what the assistants say. The &pound;250 fix helps you improve what they read about you, and the next monthly runs show whether it worked.</p></details></div></section></div>';
-  return sitePage('YachtingSignals: which superyacht suppliers the AI assistants recommend', h, { desc: 'Every month YachtingSignals asks ChatGPT, Gemini, Claude and Perplexity the same buyer questions and publishes which superyacht suppliers they recommend. Free check: does ChatGPT recommend your company?' });
+  return sitePage("YachtingSignals: superyacht suppliers AI assistants recommend", h, { desc: "Monthly league tables of which superyacht suppliers ChatGPT, Gemini, Claude and Perplexity recommend. Free check: does ChatGPT recommend your company?", ld: "{\"@context\":\"https://schema.org\",\"@graph\":[{\"@type\":\"Organization\",\"@id\":\"https://yachtingsignals.com/#org\",\"name\":\"YachtingSignals\",\"alternateName\":[\"Yachting Signals\",\"yachtingsignals.com\"],\"url\":\"https://yachtingsignals.com/\",\"description\":\"Independent monthly measurement of which superyacht suppliers ChatGPT, Gemini, Claude and Perplexity recommend, with AI visibility reports for suppliers.\",\"sameAs\":[\"https://github.com/aliprentice/yacht\"]},{\"@type\":\"WebSite\",\"@id\":\"https://yachtingsignals.com/#site\",\"name\":\"YachtingSignals\",\"url\":\"https://yachtingsignals.com/\",\"publisher\":{\"@id\":\"https://yachtingsignals.com/#org\"}}]}" });
 }
 
 // Sitemap: the public pages, plus one league page per active category that has published results.
 // lastmod for a league is the date of its latest public run; static pages carry none (no honest date to give).
 async function sitemapXml(env) {
   const base = 'https://yachtingsignals.com';
-  const urls = [{ loc: base + '/' }, { loc: base + '/league' }, { loc: base + '/check' }, { loc: base + '/privacy' }];
+  const urls = [{ loc: base + '/' }, { loc: base + '/league' }, { loc: base + '/check' }, { loc: base + '/privacy' }, { loc: base + '/monthly-report' }, { loc: base + '/pro' }, { loc: base + '/visibility-fix' }, { loc: base + '/compare' }, { loc: base + '/about' }];
   const cats = (await env.DB.prepare('SELECT id FROM categories WHERE active = 1 ORDER BY name').all()).results;
   for (const c of cats) {
     const run = await publicRun(env, c.id);
@@ -702,6 +1002,32 @@ async function sitemapXml(env) {
   return new Response(xml, { headers: { 'content-type': 'application/xml; charset=utf-8' } });
 }
 
+// ---- IndexNow (Bing etc.): key file at /<key>.txt, daily ping of changed sitemap URLs, /admin/indexnow?all=1 to resend all. Log: D1 indexnow_log.
+const INDEXNOW_KEY = 'ac5adf12d3da4ac79ecbb3d36ba819d8';
+async function indexNowRun(env, all) {
+  const xml = await (await sitemapXml(env)).text();
+  const items = [];
+  xml.replace(/<url><loc>([^<]+)<\/loc>(?:<lastmod>([^<]+)<\/lastmod>)?<\/url>/g, function (_, l, d) { items.push({ loc: l.replace(/&amp;/g, '&'), d: d || '' }); return ''; });
+  let since = '';
+  if (!all) { const last = await env.DB.prepare('SELECT substr(at, 1, 10) AS d FROM indexnow_log WHERE status BETWEEN 200 AND 299 ORDER BY id DESC LIMIT 1').first(); since = last ? last.d : ''; }
+  const list = items.filter(function (u) { return !since || (u.d && u.d >= since); }).map(function (u) { return u.loc; });
+  if (!list.length) return { n: 0, status: 0, note: 'nothing changed' };
+  const res = env.BING_API_KEY ? await fetch('https://ssl.bing.com/webmaster/api.svc/json/SubmitUrlBatch?apikey=' + encodeURIComponent(env.BING_API_KEY), { method: 'POST', headers: { 'content-type': 'application/json; charset=utf-8' }, body: JSON.stringify({ siteUrl: 'https://yachtingsignals.com/', urlList: list.slice(0, 100) }) }) : await fetch('https://www.bing.com/indexnow', { method: 'POST', headers: { 'content-type': 'application/json; charset=utf-8' }, body: JSON.stringify({ host: 'yachtingsignals.com', key: INDEXNOW_KEY, keyLocation: 'https://yachtingsignals.com/' + INDEXNOW_KEY + '.txt', urlList: list.slice(0, 10000) }) });
+  const note = (await res.text()).slice(0, 300);
+  await env.DB.prepare('INSERT INTO indexnow_log (n, status, note, urls) VALUES (?, ?, ?, ?)').bind(list.length, res.status, note, list.join('\n')).run();
+  return { n: list.length, status: res.status, note: note };
+}
+async function indexNowDaily(env) {
+  // With BING_API_KEY set, submissions go through Bing's Webmaster URL Submission API (IndexNow from Cloudflare IPs got 429 on 5 Dec 2026).
+  const one = await env.DB.prepare('SELECT id, urls FROM indexnow_log WHERE status = -1 ORDER BY id LIMIT 1').first();
+  if (one) { const u = one.urls || 'https://yachtingsignals.com/'; const res = await fetch('https://www.bing.com/indexnow?url=' + encodeURIComponent(u) + '&key=' + INDEXNOW_KEY); await env.DB.prepare('UPDATE indexnow_log SET status = ?, note = ?, n = 1, at = datetime(\'now\') WHERE id = ?').bind(res.status, ('single GET: ' + (await res.text())).slice(0, 300), one.id).run(); return; }
+  const any = await env.DB.prepare('SELECT id FROM indexnow_log LIMIT 1').first();
+  if (any && new Date().getUTCMinutes() !== 7) return;
+  if (await env.DB.prepare("SELECT id FROM indexnow_log WHERE status BETWEEN 200 AND 299 AND at > datetime('now', '-23 hours') LIMIT 1").first()) return;
+  if (await env.DB.prepare("SELECT id FROM indexnow_log WHERE at > datetime('now', '-50 minutes') LIMIT 1").first()) return;
+  await indexNowRun(env, false);
+}
+
 const app = {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
@@ -710,19 +1036,26 @@ const app = {
       if (!LIVE_LEAGUES || Date.now() - LIVE_AT > 300000) { try { await liveLeagueList(env); } catch (e) {} }
       if (path === '/robots.txt') return new Response('User-agent: *\nAllow: /\nDisallow: /admin\n\nSitemap: https://yachtingsignals.com/sitemap.xml\n', { headers: { 'content-type': 'text/plain; charset=utf-8' } });
       if (path === '/sitemap.xml') return await sitemapXml(env);
+      if (path === '/' + INDEXNOW_KEY + '.txt') return new Response(INDEXNOW_KEY, { headers: { 'content-type': 'text/plain; charset=utf-8' } });
       if (path === '/') return await homePage(env, url);
-      if (path === '/start') return req.method === 'POST' ? await planPost(req, env) : planPage(url.searchParams.get('plan'), '');
+      if (path === '/monthly-report') return salesReport();
+      if (path === '/pro') return salesPro();
+      if (path === '/visibility-fix') return salesFix();
+      if (path === '/compare') return comparePage();
+      if (path === '/about') return aboutPage();
+      if (path === '/start') return req.method === 'POST' ? await planPost(req, env) : Response.redirect(url.origin + '/' + (PLAN_PAGE[url.searchParams.get('plan')] || 'monthly-report') + '#request', 301);
       if (path === '/privacy') return privacyPage();
       if (path === '/check' && req.method === 'POST') return await ckStart(req, env);
       if (path === '/check') return ckPage('Does ChatGPT recommend your company? Free check | YachtingSignals', ckForm(''), true);
       if (path.indexOf('/check/r/') === 0) return await ckShow(req, env, url);
       if (path === '/insights') return await insightsIndex(env);
-      if (path.indexOf('/insights/') === 0) return await insightsArticle(env, decodeURIComponent(path.split('/')[2] || ''), false);
+      if (path.indexOf('/insights/') === 0) return await insightsArticle(env, decodeURIComponent(path.split('/')[2] || ''), url.searchParams.get('preview') === INSIGHTS_PREVIEW_KEY);
       if (path === '/llms.txt') return await llmsTxt(env);
       if (path === '/league') return await leaguePage(env, '');
       if (path.indexOf('/league/') === 0) return await leaguePage(env, decodeURIComponent(path.split('/')[2] || ''));
       if (path.indexOf('/admin') === 0) {
         if (!authed(req, env)) return new Response('Login needed', { status: 401, headers: { 'www-authenticate': 'Basic realm="AI tracker admin"' } });
+        if (path === '/admin/indexnow') return new Response(JSON.stringify(await indexNowRun(env, url.searchParams.get('all') === '1'), null, 2), { headers: { 'content-type': 'application/json; charset=utf-8' } });
         if (req.method === 'POST') {
           const f = await req.formData();
           let msg = '';
@@ -777,6 +1110,7 @@ const app = {
       for (const c of cats) { try { await createRun(env, c.id, 1000, 'monthly'); } catch (e) {} }
       return;
     }
+    try { await indexNowDaily(env); } catch (e) {}
     await tick(env, 5);
   }
 };
@@ -784,9 +1118,9 @@ const app = {
 // ---- Outreach report pages (/r/<slug>), private links, noindex. Data: outreach_pages table + the league run in D1.
 const YR_ENG = ['openai', 'gemini', 'claude', 'perplexity'];
 const YR_EN = { openai: 'ChatGPT', gemini: 'Gemini', claude: 'Claude', perplexity: 'Perplexity' };
-const YR_CATN = { stabilisers: 'superyacht stabilisers', decking: 'superyacht decking and flooring', lighting: 'superyacht lighting', brokerage: 'superyacht brokerage and charter', tenders: 'superyacht tenders and limo tenders', watermakers: 'superyacht watermakers' };
-const YR_CATS = { stabilisers: 'Stabilisers', decking: 'Decking & flooring', lighting: 'Lighting', brokerage: 'Brokerage & charter', tenders: 'Tenders & limo tenders', watermakers: 'Watermakers' };
-const YR_RUNDATE = { 12: '18 November 2026', 15: '21 November 2026', 16: '21 November 2026', 17: '22 November 2026', 18: '24 November 2026', 19: '25 November 2026' };
+const YR_CATN = { stabilisers: 'superyacht stabilisers', decking: 'superyacht decking and flooring', lighting: 'superyacht lighting', brokerage: 'superyacht brokerage and charter', tenders: 'superyacht tenders and limo tenders', watermakers: 'superyacht watermakers', glazing: 'superyacht glazing and windows', passerelles: 'superyacht passerelles and gangways', 'island-yachts': 'yacht charters and yacht sales in the Bahamas', yachtsblue: 'yacht brokerage, new build advisory and refit in Florida' };
+const YR_CATS = { stabilisers: 'Stabilisers', decking: 'Decking & flooring', lighting: 'Lighting', brokerage: 'Brokerage & charter', tenders: 'Tenders & limo tenders', watermakers: 'Watermakers', glazing: 'Glazing & windows', passerelles: 'Passerelles & gangways', 'island-yachts': 'Bahamas charter & sales', yachtsblue: 'Florida brokerage & new build advisory' };
+const YR_RUNDATE = { 12: '18 November 2026', 15: '21 November 2026', 16: '21 November 2026', 17: '22 November 2026', 18: '24 November 2026', 19: '25 November 2026', 20: '28 November 2026', 21: '28 November 2026', 44: '4 December 2026', 45: '4 December 2026' };
 const YR_CSS = `:root{--bg:#FBF8F3;--fg:#1F3240;--muted:#4E5F6C;--line:#E4DDD2;--card:#FFFFFF;--hero:#1F3240;--hero2:#2B4556;--herofg:#FFFFFF;--herosub:#C9D3DB;--accent:#1F7A99;--eyebrow:#8FD0EC;--yes:#1D6B4F;--yesbg:#DDF0E7;--no:#8A4B1B;--nobg:#F6E6D8;--na:#6B7780;
 --display:'Fraunces',Georgia,serif;--body:'Nunito Sans',system-ui,-apple-system,sans-serif}
 @media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--bg:#121C24;--fg:#E7EDF1;--muted:#A9B7C1;--line:#2B3A46;--card:#1A2731;--hero:#0B141B;--hero2:#1E3140;--herofg:#FFFFFF;--herosub:#B8C6D0;--accent:#7CC4E0;--eyebrow:#8FD0EC;--yes:#9BE0BF;--yesbg:#183A2D;--no:#F1BE93;--nobg:#3E2A1B;--na:#8996A0;color-scheme:dark}}
@@ -975,7 +1309,7 @@ function yrRender(m, i) {
   const head = [`<title>${yrEsc(b)} AI visibility report</title>`,
     '<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600;9..144,700&family=Nunito+Sans:opsz,wght@6..12,400;6..12,600;6..12,700&display=swap">',
     `<style>\n${YR_CSS}\n</style>`].join('\n');
-  const h = [`<header class="top"><div class="wrap"><span class="brand">YachtingSignals</span><span class="meta">Private report · ${yrEsc(YR_CATS[cat])} · November 2026</span></div></header>`,
+  const h = [`<header class="top"><div class="wrap"><span class="brand">YachtingSignals</span><span class="meta">Private report · ${yrEsc(YR_CATS[cat])} · ${yrEsc((YR_RUNDATE[m.run_id] || '1 November 2026').replace(/^\d+ /, ''))}</span></div></header>`,
     `<div class="hero"><div class="wrap"><p class="eyebrow">Prepared for ${yrEsc(m.company)}</p><h1>How the AI assistants rank ${yrEsc(b)}</h1><p class="lede">${yrEsc(yrHeadline(b, i))}</p>`,
     '<div class="stats">',
     `<div class="stat"><b>${yrOrd(i.rank)}</b><span>of ${i.nm} brands the AIs named</span></div>`,
@@ -1003,9 +1337,9 @@ function yrRender(m, i) {
     for (const q of i.missedKey) h.push(`<tr><td>${yrEsc(q.q)}</td><td>${yrEsc(q.top.join(' · ') || 'No brand named')}</td></tr>`);
     h.push('</tbody></table></div></section>');
   }
-  const named = i.qrows.filter(q => q.cells.some(c => c));
+  const named = i.qrows;
   if (named.length) {
-    h.push('<section><h2>Every question that named you</h2><p class="key"><span><span class="pill y">3rd</span> your place among the brands in that answer</span><span>· not named</span></p><div class="tbl"><table><thead><tr><th class="c">#</th><th>Buyer question</th>' + YR_ENG.map(e => `<th class="c">${YR_EN[e]}</th>`).join('') + "<th>ChatGPT's top 3</th></tr></thead><tbody>");
+    h.push('<section><h2>Every question we asked, and who answered</h2><p class="key"><span><span class="pill y">3rd</span> your place among the brands in that answer</span><span>· not named</span></p><div class="tbl"><table><thead><tr><th class="c">#</th><th>Buyer question</th>' + YR_ENG.map(e => `<th class="c">${YR_EN[e]}</th>`).join('') + "<th>ChatGPT's top 3</th></tr></thead><tbody>");
     for (const q of named) h.push(`<tr><td class="c">${q.n}</td><td>${yrEsc(q.q)}</td>` + q.cells.map(yrCell).join('') + `<td>${yrEsc(q.top.join(' · '))}</td></tr>`);
     h.push('</tbody></table></div></section>');
   }
@@ -1016,8 +1350,8 @@ function yrRender(m, i) {
   h.push('<section><h2>Your quickest wins</h2><div class="wins">');
   yrWins(i).forEach(([t, txt], k) => h.push(`<div class="win"><span class="num">${k + 1}</span><h3>${yrEsc(t)}</h3><p>${yrEsc(txt)}</p></div>`));
   h.push('</div></section>');
-  h.push("<section class=\"offer\"><div><h3>Monthly report, £20 a month</h3><p>Every month: your rank and score, every buyer question with your result on each assistant, who was named instead and how the AI describes you. Founding price £200 a year.</p></div><div><h3>Pro, £59 a month</h3><p>Everything in the monthly report, plus your own 50 search terms, paid and free ChatGPT compared, and every question asked as a buyer in the UK, Netherlands, Italy, France and the US.</p></div><div><h3>Visibility fix, £250</h3><p>These wins turned into ready-to-use page text for your site and a short list of publications to approach. Next month's report shows whether it worked.</p></div></section>");
-  h.push("<section class=\"next\"><h2>Next steps if you're interested</h2><ol><li><b>Reply or email.</b> Reply to the message you received, or write to <a href=\"mailto:ali@yachtingsignals.com\">ali@yachtingsignals.com</a>. A one-line \"interested\" is enough.</li><li><b>We agree what to track.</b> We confirm your category, the competitors you care about and the search terms your buyers use (up to 50 of your own on Pro).</li><li><b>You get the monthly report.</b> £20 a month, or £200 a year at the founding price, or Pro at £59 a month. Each report shows your rank, every question and who was named instead.</li><li><b>Optional: the £250 fix.</b> Ready-to-use page text and publications to approach, based on the wins above. The next report shows whether it worked.</li></ol></section>");
+  h.push("<section class=\"offer\"><div><h3>Monthly report, " + (decOffer() ? "£10 a month (December offer)" : "£20 a month") + "</h3><p>Every month: your rank and score, every buyer question with your result on each assistant, who was named instead and how the AI describes you. " + (decOffer() ? "December offer for new sign-ups: £10 a month instead of £20, fixed for 12 months, or £100 a year instead of £200." : "Founding price £200 a year.") + "</p></div><div><h3>Pro, £79 a month</h3><p>Everything in the monthly report, plus your own 100 search terms, paid and free ChatGPT compared, and every question asked in English as a UK and US buyer. Extra markets or languages £30 a month each.</p></div><div><h3>Visibility fix, £250</h3><p>AI doesn't name you for one of the questions above? We fix that one page, and next month's report shows if it worked.</p></div></section>");
+  h.push("<section class=\"next\"><h2>Next steps if you're interested</h2><ol><li><b>Reply or email.</b> Reply to the message you received, or write to <a href=\"mailto:ali@yachtingsignals.com\">ali@yachtingsignals.com</a>. A one-line \"interested\" is enough.</li><li><b>We agree what to track.</b> We confirm your category, the competitors you care about and the search terms your buyers use (up to 100 of your own on Pro).</li><li><b>You get the monthly report.</b> " + (decOffer() ? "£10 a month (December offer, fixed for 12 months) or £100 a year" : "£20 a month, or £200 a year at the founding price") + ", or Pro at £79 a month. Each report shows your rank, every question and who was named instead.</li><li><b>Optional: the £250 fix.</b> Ready-to-use page text and publications to approach, based on the wins above. The next report shows whether it worked.</li></ol></section>");
   h.push(`<p class="fine">Prepared from ${i.nq} buyer questions asked of ChatGPT, Gemini, Claude and Perplexity with web search on, on ${YR_RUNDATE[i.run]} (${i.total} answers). Quotes are taken from the AI's answers, not from ${yrEsc(b)}, and YachtingSignals has not checked them. Results come from the assistants' official connections and can differ slightly from what a signed-in user sees. </p>`);
   h.push(`<p class="fine">Questions, or want the monthly report or the fix? Reply to the message you received or write to <b>ali@yachtingsignals.com</b>. See the full league at <a href="https://yachtingsignals.com/league/${cat}">yachtingsignals.com/league/${cat}</a>. <a href="https://yachtingsignals.com/privacy">Privacy</a>.</p>`);
   h.push('</div></main>');
@@ -1050,6 +1384,22 @@ async function outreachPage(env, slug, ctx, preview) {
 }
 
 // One address per page: https, no www, no trailing slash. Public pages also name it in a canonical tag.
+
+// ---- About page (/about), added 5 Dec 2026 (ali approved). LinkedIn and call links to add later.
+function aboutPage() {
+  const h = '<main class="wrap" style="padding-top:44px;max-width:760px"><p class="eyebrow">About</p><h1>We ask the AI assistants what your buyers ask. Then we publish what they say.</h1>' +
+    '<p class="lead">YachtingSignals tracks which superyacht suppliers ChatGPT, Gemini, Claude and Perplexity recommend, every month, in every category we cover.</p>' +
+    '<h2>Who runs it</h2><p>YachtingSignals is run by Ali Prentice from Roquefort-les-Pins, close to Antibes and the French Riviera, the heart of the yachting industry. My background is many years in analytics and improving conversion rates.</p>' +
+    '<p>I started it because buyers now ask an AI assistant for a shortlist before they call anyone, and nobody in yachting could see who was on that list. Companies also need to see where their content has gaps, and how to get recognised and found in AI search results.</p>' +
+    '<h2>What we measure</h2><ul><li>Up to 100 buyer questions per category, written the way an owner, captain, shipyard or broker would ask them.</li><li>The same questions go to ChatGPT, Gemini, Claude and Perplexity, with web search on.</li><li>We record every brand named, in order, and every website each assistant cites.</li><li>Since November 2026 we have tracked 14 categories and collected nearly 6,000 answers.</li></ul>' +
+    '<h2>What we don&rsquo;t do</h2><ul><li>Nobody pays to be in a league, and nobody can pay to move up one.</li><li>We don&rsquo;t sell ads or sponsored placements.</li><li>Clients get their own report. The public leagues use the same method for everyone.</li></ul>' +
+    '<h2>Why trust the numbers</h2><p>Every league page shows the date of its run and how many answers it is built on. Each article explains how we measured it. Assistants change their answers from month to month, so we re-run every category monthly and show the date at the top.</p>' +
+    '<div class="card" style="margin-top:28px"><h3>Get in touch</h3><p style="color:var(--body)"><a href="mailto:ali@yachtingsignals.com" style="font-weight:700">ali@yachtingsignals.com</a></p><a class="btn" href="/league">See the leagues</a> <a class="btn" href="/check">Run my free check</a></div></main>';
+  const ld = { '@context': 'https://schema.org', '@type': 'AboutPage', name: 'About YachtingSignals', url: CANON_BASE + '/about', mainEntity: { '@type': 'Organization', name: 'YachtingSignals', url: CANON_BASE, founder: { '@type': 'Person', name: 'Ali Prentice', jobTitle: 'Founder', address: { '@type': 'PostalAddress', addressLocality: 'Roquefort-les-Pins', addressCountry: 'FR' } } } };
+  return sitePage('About YachtingSignals: who runs it and how we measure', h, { desc: 'Who runs YachtingSignals, what we measure each month across ChatGPT, Gemini, Claude and Perplexity, and why nobody can pay to be in a league.', ld: JSON.stringify(ld).replace(/</g, '\\u003c') });
+}
+// Private preview of draft articles without admin login: /insights/<slug>?preview=<key>. Drafts stay noindex. Change the key to revoke.
+const INSIGHTS_PREVIEW_KEY = '28d9f63d588f106077';
 // ---- Insights articles (/insights). Articles live in D1 table `articles`; status 'draft' or 'live'.
 // Publish: UPDATE articles SET status='live', published_at=datetime('now') WHERE slug=?  (no deploy needed)
 // Drafts are viewable only behind admin login at /admin/insights/<slug>.
@@ -1070,7 +1420,11 @@ async function insightsArticle(env, slug, admin) {
   try { a = await env.DB.prepare('SELECT * FROM articles WHERE slug = ?' + (admin ? '' : " AND status = 'live'")).bind(slug).first(); } catch (e) { a = null; }
   if (!a) return notFoundPage();
   const banner = a.status !== 'live' ? '<div class="card" style="background:#fff4d6;margin-bottom:16px"><strong>Draft preview.</strong> Not public. Publish with: UPDATE articles SET status=\'live\', published_at=datetime(\'now\') WHERE slug=\'' + esc(a.slug) + '\'</div>' : '';
-  return sitePage(a.title + ' | YachtingSignals', '<main class="wrap" style="padding-top:44px">' + banner + a.body + '</main>', { desc: a.description, ld: insightsLd(a), noindex: a.status !== 'live' });
+  let runD = '';
+  if (a.run_id) { try { const rr = await env.DB.prepare('SELECT created_at FROM runs WHERE id = ?').bind(a.run_id).first(); if (rr && rr.created_at) runD = fmtDate(rr.created_at); } catch (e) {} }
+  const dl = '<p class="muted ys-dateline" style="font-size:14px;margin:-6px 0 18px">Updated <time datetime="' + esc(String(a.updated_at || '').slice(0, 10)) + '">' + fmtDate(a.updated_at) + '</time>' + (runD ? ' &middot; Data from our run of ' + runD + ' &middot; Refreshed after each monthly run' : '') + '</p>';
+  let abody = String(a.body || ''); const hk = abody.indexOf('</h1>'); abody = hk >= 0 ? abody.slice(0, hk + 5) + dl + abody.slice(hk + 5) : dl + abody;
+  return sitePage(a.title + ' | YachtingSignals', '<main class="wrap" style="padding-top:44px">' + banner + abody + '</main>', { desc: a.description, ld: insightsLd(a), noindex: a.status !== 'live' });
 }
 async function adminInsights(env) {
   let rows = [];
@@ -1085,11 +1439,73 @@ async function llmsTxt(env) {
   let rows = [];
   try { rows = (await env.DB.prepare("SELECT slug, title, description FROM articles WHERE status = 'live' ORDER BY published_at DESC").all()).results; } catch (e) { rows = []; }
   if (rows.length) { t += '\n## Insights\n\n'; for (const r of rows) t += '- [' + r.title + '](' + CANON_BASE + '/insights/' + r.slug + ')' + (r.description ? ': ' + r.description : '') + '\n'; }
-  t += '\n## For suppliers\n\n- [Free AI check](' + CANON_BASE + '/check): three buyer questions on free ChatGPT for your company\n- [Pricing](' + CANON_BASE + '/#pricing)\n';
+  t += '\n## For suppliers\n\n- [Free AI check](' + CANON_BASE + '/check): three buyer questions on free ChatGPT for your company\n- [Pricing](' + CANON_BASE + '/#pricing)\n- [Monthly report](' + CANON_BASE + '/monthly-report): monthly AI visibility report for one category\n- [Pro](' + CANON_BASE + '/pro): 79 pounds a month; own search terms, paid and free ChatGPT, UK and US buyers in English, extra markets or languages 30 pounds a month each\n- [Visibility fix](' + CANON_BASE + '/visibility-fix): 250 pounds one-off; we fix the one page that should get you named for a buyer question you miss\n- [Compare](' + CANON_BASE + '/compare): prices and services of AI visibility tools and agencies compared with YachtingSignals\n';
   return new Response(t, { headers: { 'content-type': 'text/plain; charset=utf-8' } });
 }
 
 const CANON_BASE = 'https://yachtingsignals.com';
+// ===== VISIT AND CLICK TRACKING (events table, added 2 Dec 2026) =====
+const EV_PAGES = { '/': 1, '/monthly-report': 1, '/pro': 1, '/visibility-fix': 1, '/compare': 1, '/about': 1, '/start': 1, '/check': 1 };
+const EV_BOT = /bot|crawl|spider|slurp|headless|preview|scan|python|curl|wget|httpclient|go-http|java\/|axios|node-fetch|okhttp|facebookexternalhit|embedly|lighthouse|pingdom|uptime|monitor|proofpoint|mimecast|barracuda|validator|feed|fetch|phantom|selenium|puppeteer|playwright/i;
+function evBot(req) { const ua = req.headers.get('user-agent') || ''; return (!ua || EV_BOT.test(ua) || !req.headers.get('accept-language')) ? 1 : 0; }
+function evOwner(req) { return /(?:^|;\s*)ys_owner=1/.test(req.headers.get('cookie') || '') ? 1 : 0; }
+function evFrom(req) { const r = req.headers.get('referer') || ''; if (!r) return ''; try { const u = new URL(r); return /(^|\.)yachtingsignals\.com$/.test(u.hostname) ? (u.pathname + u.search).slice(0, 120) : u.hostname.slice(0, 80); } catch (e) { return ''; } }
+async function evLog(req, env, kind, path, target, label, plan, from) {
+  try {
+    const ip = await ipHash(req);
+    await env.DB.prepare('INSERT INTO events (kind, path, target, label, plan, from_path, country, bot, owner, ip, ua) VALUES (?,?,?,?,?,?,?,?,?,?,?)').bind(kind, String(path || '').slice(0, 160), String(target || '').slice(0, 160), String(label || '').slice(0, 80), String(plan || '').slice(0, 30), String(from || '').slice(0, 160), (req.cf && req.cf.country) || '', evBot(req), evOwner(req), ip, (req.headers.get('user-agent') || '').slice(0, 160)).run();
+  } catch (e) {}
+}
+async function evBeacon(req, env) {
+  try {
+    const t = (await req.text()).slice(0, 1000);
+    const d = JSON.parse(t);
+    const ip = await ipHash(req);
+    const n = (await env.DB.prepare("SELECT COUNT(*) AS n FROM events WHERE kind = 'click' AND ip = ? AND created_at > datetime('now','-1 day')").bind(ip).first()).n;
+    if (n < 300) await evLog(req, env, 'click', d.p, d.t, d.l, '', evFrom(req));
+  } catch (e) {}
+  return new Response(null, { status: 204 });
+}
+function evClient() {
+  document.addEventListener('click', function (e) {
+    var a = e.target && e.target.closest && e.target.closest('a,button,input[type=submit]');
+    if (!a) return;
+    var t = '';
+    if (a.tagName === 'A') {
+      var u; try { u = new URL(a.getAttribute('href') || '', location.href); } catch (x) { return; }
+      if (u.host === location.host) { if (!/^\/(monthly-report|pro|visibility-fix|start|check)\/?$/.test(u.pathname)) return; t = u.pathname + u.search; }
+      else if (/stripe\.com$/.test(u.hostname)) t = 'stripe:' + u.pathname; else return;
+    } else {
+      if (!a.form || (a.type && a.type !== 'submit')) return;
+      t = 'submit:' + (a.form.getAttribute('action') || location.pathname);
+    }
+    var d = JSON.stringify({ t: t, p: location.pathname + location.search, l: (a.textContent || a.value || '').replace(/\s+/g, ' ').trim().slice(0, 60) });
+    try { if (navigator.sendBeacon) navigator.sendBeacon('/e', new Blob([d], { type: 'text/plain' })); else fetch('/e', { method: 'POST', body: d, keepalive: true }); } catch (x) {}
+  }, true);
+}
+const EV_JS = '<script>(' + evClient.toString() + ')();</script>';
+function evInject(res) {
+  if (!res || res.status !== 200 || (res.headers.get('content-type') || '').indexOf('text/html') !== 0) return res;
+  return new HTMLRewriter().on('body', { element(e) { e.append(EV_JS, { html: true }); } }).transform(res);
+}
+async function evAdmin(env, url) {
+  const days = Math.max(1, Math.min(365, Number(url.searchParams.get('days')) || 7));
+  const since = "datetime('now','-" + days + " days')";
+  const q = async function (sql) { return (await env.DB.prepare(sql).all()).results; };
+  const clicks = await q("SELECT target, path, SUM(bot=0 AND owner=0) AS people, SUM(owner=1) AS you, SUM(bot=1) AS bots FROM events WHERE kind='click' AND created_at > " + since + " GROUP BY target, path ORDER BY people DESC, you DESC");
+  const views = await q("SELECT path, plan, SUM(bot=0 AND owner=0) AS people, SUM(owner=1) AS you, SUM(bot=1) AS bots FROM events WHERE kind='view' AND created_at > " + since + " GROUP BY path, plan ORDER BY path, plan");
+  const recent = await q("SELECT created_at, kind, path, target, label, from_path, country, bot, owner FROM events WHERE bot=0 AND owner=0 ORDER BY id DESC LIMIT 50");
+  const leads = await q("SELECT COUNT(*) AS n FROM leads WHERE created_at > " + since);
+  const tbl = function (rows, cols) { return '<table><tr>' + cols.map(function (c) { return '<th>' + c + '</th>'; }).join('') + '</tr>' + (rows.length ? rows.map(function (r) { return '<tr>' + cols.map(function (c) { return '<td>' + esc(String(r[c] == null ? '' : r[c])) + '</td>'; }).join('') + '</tr>'; }).join('') : '<tr><td colspan="' + cols.length + '">None yet</td></tr>') + '</table>'; };
+  let h = '<p><a href="/admin">&larr; Admin</a></p><h1>Clicks and visits: last ' + days + ' days</h1><p>Show: <a href="?days=1">1 day</a> · <a href="?days=7">7 days</a> · <a href="?days=30">30 days</a> · <a href="?days=365">all</a></p>';
+  h += '<p class="muted">"people" excludes bots and your own browser (any browser that has opened /admin is marked as you). Plan request forms sent in this period: <b>' + leads[0].n + '</b>.</p>';
+  h += '<h2>Button clicks</h2>' + tbl(clicks, ['target', 'path', 'people', 'you', 'bots']);
+  h += '<h2>Page visits</h2>' + tbl(views, ['path', 'plan', 'people', 'you', 'bots']);
+  h += '<h2>Latest 50 events from people</h2>' + tbl(recent, ['created_at', 'kind', 'path', 'target', 'label', 'from_path', 'country']);
+  return page('Clicks and visits', h);
+}
+// ===== END TRACKING =====
+
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
@@ -1097,11 +1513,16 @@ export default {
     const path = url.pathname.replace(/\/+$/, '') || '/';
     const ours = url.hostname === 'yachtingsignals.com' || url.hostname === 'www.yachtingsignals.com';
     if (read && ours && (url.protocol !== 'https:' || url.hostname !== 'yachtingsignals.com' || path !== url.pathname)) return Response.redirect(CANON_BASE + path + url.search, 301);
-    if (read && /^\/r\/[a-z0-9-]{3,120}$/.test(path)) return outreachPage(env, path.slice(3), ctx, url.searchParams.has('preview'));
-    const res = await app.fetch(req, env, ctx);
-    const m = path.match(/^(?:\/$|\/check$|\/privacy$|\/league(?:\/[^\/]+|$)|\/insights(?:\/[^\/]+|$))/);
-    if (!read || !m || res.status !== 200) return res;
-    return new HTMLRewriter().on('head', { element(e) { e.append('<link rel="canonical" href="' + CANON_BASE + esc(m[0]) + '">', { html: true }); } }).transform(res);
+    if (path === '/e' && req.method === 'POST') return evBeacon(req, env);
+    if (read && /^\/r\/[a-z0-9-]{3,120}$/.test(path)) return evInject(await outreachPage(env, path.slice(3), ctx, url.searchParams.has('preview')));
+    let res = (path === '/admin/clicks' && authed(req, env)) ? await evAdmin(env, url) : await app.fetch(req, env, ctx);
+    if (ours && req.method === 'GET' && res.status === 200 && EV_PAGES[path]) ctx.waitUntil(evLog(req, env, 'view', path, '', '', url.searchParams.get('plan') || '', evFrom(req)));
+    if (path.indexOf('/admin') === 0) { if (res.status === 200) { res = new Response(res.body, res); res.headers.append('set-cookie', 'ys_owner=1; Path=/; Max-Age=31536000; Secure; SameSite=Lax'); } return res; }
+    const m = path.match(/^(?:\/$|\/check$|\/privacy$|\/monthly-report$|\/pro$|\/visibility-fix$|\/compare$|\/about$|\/league(?:\/[^\/]+|$)|\/insights(?:\/[^\/]+|$))/);
+    if (!read || res.status !== 200) return res;
+    let rw = new HTMLRewriter();
+    if (m) rw = rw.on('head', { element(e) { e.append('<link rel="canonical" href="' + CANON_BASE + esc(m[0]) + '">', { html: true }); } });
+    return evInject(rw.transform(res));
   },
   async scheduled(event, env, ctx) { return app.scheduled(event, env, ctx); }
 };
