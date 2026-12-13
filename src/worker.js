@@ -139,9 +139,9 @@ async function processJob(env, job) {
   }
 }
 
-// ---- Claude batch mode (Anthropic Message Batches, 50% off). Used for runs labelled 'monthly' or containing '[batch]'. ----
+// ---- Claude batch mode (Anthropic Message Batches, 50% off). Used for every run unless its label contains '[realtime]' (ali approved 11 Dec). ----
 const CLAUDE_BATCH = true;
-const BATCH_RUNS = "SELECT id FROM runs WHERE status='running' AND (label='monthly' OR label LIKE '%[batch]%')";
+const BATCH_RUNS = "SELECT id FROM runs WHERE status='running' AND COALESCE(label,'') NOT LIKE '%[realtime]%'";
 function anthHdr(env) { return { 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' }; }
 function claudeParams(env, q) {
   const model = env.CLAUDE_MODEL || 'claude-sonnet-5-5';
@@ -215,6 +215,11 @@ async function tick(env, n) {
   if (!active) return 0;
   await env.DB.prepare("UPDATE jobs SET status='pending' WHERE status='running' AND updated_at < datetime('now','-10 minutes')").run();
   try { await claudeBatchStep(env); } catch (e) {}
+  // Store returned Claude batch answers straight away (up to 40 a tick, 10 at a time) instead of 5 a minute with the rest (ali approved 12 Dec).
+  if (CLAUDE_BATCH) {
+    const ready = (await env.DB.prepare("SELECT j.* FROM jobs j WHERE j.status='pending' AND j.engine='claude' AND j.batch_id LIKE 'msgbatch%' AND EXISTS (SELECT 1 FROM batch_results b WHERE b.job_id = j.id) ORDER BY j.id LIMIT 40").all()).results;
+    for (let i = 0; i < ready.length; i += 10) await Promise.all(ready.slice(i, i + 10).map(function (j) { return processJob(env, j); }));
+  }
   const jobs = (await env.DB.prepare("SELECT * FROM jobs WHERE status='pending'" + (CLAUDE_BATCH ? " AND NOT (engine='claude' AND (batch_id IS NULL OR batch_id LIKE 'claim%') AND run_id IN (" + BATCH_RUNS + "))" : "") + " ORDER BY id LIMIT ?").bind(n).all()).results;
   await Promise.all(jobs.map(function (j) { return processJob(env, j); }));
   await env.DB.prepare("UPDATE runs SET status='done' WHERE status='running' AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.run_id = runs.id AND jobs.status IN ('pending','running','batched'))").run();
@@ -494,7 +499,7 @@ function ckResult(c) {
   let h = '<p class="muted">Free check for</p><h1>' + esc(c.company) + '</h1><p class="muted">' + esc(c.product) + ' &middot; asked of free ChatGPT, with web search on, on ' + esc(String(c.created_at).slice(0, 10)) + '</p>';
   const verdict = named === 0 ? 'When a buyer asks ChatGPT these questions, you are not on its shortlist. ChatGPT carries about 71% of AI assistant use, so this is the gap that costs you most.'
     : (named < ok.length ? 'You are on some of ChatGPT&#39;s shortlists but not all of them. ChatGPT carries about 71% of AI assistant use, so each missing answer matters.'
-    : 'ChatGPT named you every time. The monthly report shows whether that holds on Gemini, Claude and Perplexity, and whether it holds month to month.');
+    : 'ChatGPT named you every time. A full report shows whether that holds on Gemini, Claude and Perplexity, and whether it holds month to month.');
   h += '<div class="card"><div class="big">' + named + ' of ' + ok.length + '</div><p>ChatGPT answers that named ' + esc(c.company) + '.</p><p class="muted">' + verdict + '</p></div>';
   const rival = ckTopRival(r), site = ckTopSite(r, ckKeys(c.company, c.website));
   if (rival || site) {
@@ -512,13 +517,13 @@ function ckResult(c) {
     else { const others = x.names.filter(function (n, i) { return i !== x.pos - 1; }).slice(0, 3); const rest = x.names.length - others.length - (x.pos > 0 ? 1 : 0); if (others.length) h += '<p>' + (x.pos === 1 ? 'You were named first. Also named: ' : 'Named instead: ') + esc(others.join(', ')) + (rest > 0 ? ' and ' + rest + ' more' : '') + '</p>'; }
     h += '<p class="muted">In the full report: the ' + (x.sites === 1 ? 'website' : x.sites + ' websites') + ' ChatGPT read for this answer' + (x.pos > 0 ? ', and exactly how it described you' : ', and where to get listed') + '.</p></div>';
   }
-  h += '<div class="card lock" id="report"><h2>What the &pound;20 monthly report adds</h2><ul>' +
+  h += '<div class="card lock" id="report"><h2>What a full report adds</h2><ul>' +
     '<li>The websites each assistant trusted for every answer, so you know where to get listed</li>' +
     '<li>How the AI describes your company, word for word, with errors flagged</li>' +
     '<li>Gemini, Claude and Perplexity as well as ChatGPT</li>' +
-    '<li>100 buyer questions a month in your category, not 3</li>' +
-    '<li>Your rank against competitors, and how it moves each month</li></ul>' +
-    '<p class="muted">' + (decOffer() ? 'December offer for new sign-ups: &pound;10 a month or &pound;100 a year (normally &pound;20 a month or &pound;200 a year).' : 'Founding price &pound;20 a month, or &pound;200 a year.') + (named < ok.length ? ' Missing from an answer that matters? The &pound;250 <a href="/visibility-fix">visibility fix</a> fixes the page that should get you named.' : '') + '</p>';
+    '<li>Up to 100 buyer questions in your category, not 3</li>' +
+    '<li>Your rank against competitors</li></ul>' +
+    '<p class="muted">' + 'Leave your email and we will send you the full report for your category.' + (named < ok.length ? ' Missing from an answer that matters? We can write the content for that gap. <a href="/visibility-fix">Speak to us</a>, our rates are very reasonable.' : '') + '</p>';
   if (c.interest) h += '<p><b>Thank you. We will email the full report to ' + esc(c.email) + '.</b></p>';
   else h += '<form method="post" action="/check/r/' + esc(c.id) + '/report"><label for="email">Send me the full report</label><input id="email" name="email" type="email" required maxlength="120" value="' + esc(c.email || '') + '" placeholder="you@company.com"><button type="submit">Send me the report</button></form>';
   h += '</div><p class="muted">Answers come from ChatGPT&#39;s official connection and can differ slightly from what a signed-in user sees. <a href="/check">Check another company</a> &middot; <a href="/league">See the leagues</a></p>';
@@ -628,7 +633,7 @@ async function ipHash(req) { const hb = await crypto.subtle.digest('SHA-256', ne
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 function fmtDate(s, noDay) { const d = new Date(String(s).replace(' ', 'T') + 'Z'); if (isNaN(d)) return String(s).slice(0, 10); return (noDay ? '' : d.getUTCDate() + ' ') + MONTHS[d.getUTCMonth()] + ' ' + d.getUTCFullYear(); }
 async function publicRun(env, cat) {
-  return await env.DB.prepare("SELECT id FROM runs WHERE category_id = ? AND EXISTS (SELECT 1 FROM answers WHERE answers.run_id = runs.id) AND (label = 'monthly' OR (COALESCE(label,'') NOT LIKE '%test%' AND NOT EXISTS (SELECT 1 FROM runs r2 WHERE r2.category_id = runs.category_id AND r2.label = 'monthly' AND EXISTS (SELECT 1 FROM answers a2 WHERE a2.run_id = r2.id)))) ORDER BY (label = 'monthly') DESC, id DESC LIMIT 1").bind(cat).first();
+  return await env.DB.prepare("SELECT id FROM runs WHERE category_id = ? AND status = 'done' AND EXISTS (SELECT 1 FROM answers WHERE answers.run_id = runs.id) AND (label = 'monthly' OR (COALESCE(label,'') NOT LIKE '%test%' AND NOT EXISTS (SELECT 1 FROM runs r2 WHERE r2.category_id = runs.category_id AND r2.label = 'monthly' AND r2.status = 'done' AND EXISTS (SELECT 1 FROM answers a2 WHERE a2.run_id = r2.id)))) ORDER BY (label = 'monthly') DESC, id DESC LIMIT 1").bind(cat).first();
 }
 function engList(d) { return d.perEngine.filter(function (e) { return e.n > 0 && ENGINES.indexOf(e.engine) >= 0; }).sort(function (a, b) { return (WEIGHT[b.engine] || 0) - (WEIGHT[a.engine] || 0); }); }
 function engNames(d) { const l = engList(d).map(function (e) { return LABEL[e.engine]; }); return l.length > 1 ? l.slice(0, -1).join(', ') + ' and ' + l[l.length - 1] : l.join(''); }
@@ -656,10 +661,10 @@ async function leaguePage(env, cat) {
     return sitePage('League tables: who the AI assistants recommend | YachtingSignals', h, { desc: 'Monthly league tables of the superyacht suppliers ChatGPT, Gemini, Claude and Perplexity recommend to buyers.' });
   }
   const c = await env.DB.prepare('SELECT * FROM categories WHERE id = ?').bind(cat).first();
-  if (!c) return notFoundPage();
+  if (!c || !c.active) return notFoundPage();
   const last = await publicRun(env, cat);
   let h = '<main class="wrap" style="padding-top:44px"><p class="eyebrow">League table</p><h1>Who the AI assistants recommend: ' + esc(c.name) + '</h1>';
-  if (!last) return sitePage(c.name + ' | YachtingSignals', h + '<p>No results yet.</p></main>');
+  if (!last) return sitePage(c.name + ' | YachtingSignals', h + '<p>No results yet.</p></main>', { noindex: true });
   const d = await leagueData(env, last.id);
   const nQ = await nQuestions(env, last.id);
   h += '<p class="muted ys-dateline" style="font-size:14px;margin:-6px 0 14px">Updated <time datetime="' + esc(String(d.run.created_at || '').slice(0, 10)) + '">' + fmtDate(d.run.created_at) + '</time> &middot; Refreshed monthly</p>';
@@ -678,15 +683,15 @@ const STRIPE_LINKS = {
   report_december: '', // Monthly report, December offer: GBP 10 a month (shown until 31 December 2026)
   report_monthly: '',  // Monthly report, normal price: GBP 20 a month (used from 1 January 2027)
   report_yearly: '',   // Monthly report, yearly: GBP 100 a year for December 2026 sign-ups (December offer), GBP 200 a year founding price from 1 January 2027
-  pro: '',             // Pro: GBP 79 a month (extra markets/languages GBP 30 a month each)
-  fix: ''              // Visibility fix: GBP 250 one-off
+  pro: '',             // Pro: GBP 79 a month, up to 150 questions (extra languages GBP 30 a month each)
+  fix: ''              // Content for your gaps: no public price since 9 Dec 2026, quoted on request
 };
 // December offer on the monthly report: 50% off, shown until the end of 31 December 2026 (UK time), then the page goes back to GBP 20 by itself.
 const DEC_OFFER_END = Date.UTC(2027, 0, 1);
-function decOffer() { return Date.now() < DEC_OFFER_END; }
-const PLAN_PAGE = { report: 'monthly-report', pro: 'pro', fix: 'visibility-fix' };
+function decOffer() { return false; } // December offer withdrawn 9 Dec 2026 (ali). Was: Date.now() < DEC_OFFER_END
+const PLAN_PAGE = { report: 'pro', pro: 'pro', fix: 'visibility-fix' };
 const PAGE_PLAN = { 'monthly-report': 'report', 'pro': 'pro', 'visibility-fix': 'fix' };
-function buyHref(key, plan) { const l = STRIPE_LINKS[key]; return l ? l : '/' + (PLAN_PAGE[plan] || 'monthly-report') + '#request'; }
+function buyHref(key, plan) { const l = STRIPE_LINKS[key]; return l ? l : '/' + (PLAN_PAGE[plan] || 'pro') + '#request'; }
 function reportBuyKey() { return decOffer() ? 'report_december' : 'report_monthly'; }
 
 const SALES_CSS = '.sp-hero{background:var(--mist);padding:52px 20px 64px}.sp-hero>.in{max-width:1120px;margin:0 auto;display:flex;flex-wrap:wrap;gap:36px 48px;align-items:flex-start}.sp-l{flex:999 1 520px;min-width:0}.sp-r{flex:1 1 320px;min-width:0}' +
@@ -705,8 +710,8 @@ function spFeat(a) { return '<div class="feat-grid">' + a.map(function (f, i) { 
 function spFaq(a) { return '<div class="faq">' + a.map(function (q) { return '<details><summary>' + q[0] + '</summary><p>' + q[1] + '</p></details>'; }).join('') + '</div>'; }
 function spPlans(on) {
   const r = decOffer() ? '&pound;10 a month in December' : '&pound;20 a month';
-  const all = [['monthly-report', 'Monthly report', r], ['pro', 'Pro', '&pound;79 a month'], ['visibility-fix', 'Visibility fix', '&pound;250 one-off'], ['check', 'Free check', '3 questions on ChatGPT, free']];
-  return '<section class="sp-sec"><h2>Compare the options</h2><div class="plans3">' + all.map(function (p) { return '<a href="/' + p[0] + '"' + (p[0] === on ? ' class="on" aria-current="page"' : '') + '><b>' + p[1] + '</b><span>' + p[2] + '</span></a>'; }).join('') + '</div></section>';
+  const all = [['pro', 'Pro', '&pound;79 a month'], ['visibility-fix', 'Content for your gaps', 'Very reasonable rates, just ask'], ['check', 'Free check', '3 questions on ChatGPT, free']];
+  return '<section class="sp-sec"><h2>Compare the options</h2><div class="plans3">' + all.filter(function (p) { return !(on === 'pro' && p[0] === 'check'); }).map(function (p) { return '<a href="/' + p[0] + '"' + (p[0] === on ? ' class="on" aria-current="page"' : '') + '><b>' + p[1] + '</b><span>' + p[2] + '</span></a>'; }).join('') + '</div></section>';
 }
 const SP_RUN_FINDINGS = '<div class="sp-who">' +
   '<p class="quote"><b>Each assistant tells a different story.</b> In the December 2026 brokerage run, Y.CO was named in 20 of 35 Claude answers but only 16 of 100 on ChatGPT, the assistant most buyers use.</p>' +
@@ -724,7 +729,7 @@ function planFormSection(k, msg) {
   return '<section class="sp-sec" id="request" style="scroll-margin-top:20px"><h2>' + p.head + '</h2><p class="sub">' + p.line + '</p><div style="max-width:640px">' + (msg ? '<p class="err">' + esc(msg) + '</p>' : '') +
     '<form method="post" action="/start" class="card" style="position:relative"><input type="hidden" name="plan" value="' + k + '">' + HP +
     '<label for="s-company">Company name</label><input id="s-company" name="company" required maxlength="80" autocomplete="organization"><label for="s-email">Work email</label><input id="s-email" name="email" type="email" required maxlength="120" autocomplete="email"><label for="s-website">Website</label><input id="s-website" name="website" maxlength="120" placeholder="example.com">' + (k === 'report' ? '<label for="s-billing">How would you like to pay?</label><select id="s-billing" name="billing"><option value="monthly">Monthly: ' + (decOffer() ? '&pound;10 a month (December offer)' : '&pound;20 a month') + '</option><option value="yearly">Yearly: ' + (decOffer() ? '&pound;100 a year (December offer)' : '&pound;200 a year') + '</option></select>' : '') + '<label for="s-note">Anything we should know? (optional)</label><textarea id="s-note" name="note" rows="3" maxlength="600"></textarea><button type="submit">' + p.cta + '</button></form>' +
-    '<p class="muted">We will email you a secure payment link and confirm the details before anything starts. Nothing is charged until you pay that link. Not sure yet? <a href="/check">Run the free check first</a>.</p></div>' +
+    '<p class="muted">We will email you a secure payment link and confirm the details before anything starts. Nothing is charged until you pay that link. ' + (k === 'pro' ? 'Not useful in your first month? Tell us and you don&rsquo;t pay.' : 'Not sure yet? <a href="/check">Run the free check first</a>.') + '</p></div>' +
     (k === 'report' ? '<script>if(location.hash==="#yearly"){var b=document.getElementById("s-billing");b.value="yearly";document.getElementById("request").scrollIntoView()}</script>' : '') +
     (msg ? '<script>document.getElementById("request").scrollIntoView()</script>' : '') + '</section>';
 }
@@ -760,40 +765,93 @@ function salesReport() {
       (dec ? ['What is the December offer?', 'Sign up for the monthly report in December 2026 and pay &pound;10 a month instead of &pound;20, fixed for 12 months. Prefer to pay yearly? It is &pound;100 for the year instead of &pound;200.'] : ['Is there a yearly price?', 'Yes. The founding price is &pound;200 a year.']),
       ['Can I cancel?', 'Yes. The monthly report can be cancelled at any time.'],
       ['Does paying change my place in the league?', 'No. Rankings come only from what the assistants say. You get your own report and help with your gaps, never a place in the table.'],
-      ['I want my own search terms and other countries.', 'That is <a href="/pro">Pro</a>, &pound;79 a month: 100 search terms of your own, paid ChatGPT next to free, and extra markets or languages from &pound;30 a month each.']]) + '</section>' +
+      ['I want my own search terms and other countries.', 'That is <a href="/pro">Pro</a>, &pound;79 a month: up to 150 questions of your own on any market, country, product or service, with recommendations, a content gap analysis and draft content.']]) + '</section>' +
     '<div class="cta-band"><div><h2>Get your first report</h2><p>' + (dec ? 'December offer: &pound;10 a month instead of &pound;20, fixed for 12 months, or &pound;100 a year instead of &pound;200.' : '&pound;20 a month, or &pound;200 a year.') + ' Cancel at any time.</p></div><a class="btn" href="' + esc(buyHref(reportBuyKey(), 'report')) + '">Buy the monthly report</a></div>';
   return salesShell('monthly-report', 'Monthly AI visibility report for yacht suppliers | YachtingSignals', 'A monthly report showing where your superyacht business ranks in ChatGPT, Gemini, Claude and Perplexity, who is named instead and what the AI says about you.', hero, buy, rest);
 }
 
+// ---- Pro page v2 (13 Dec 2026, ali approved). Sample data: stabilisers run 46 (5 Dec) and free vs paid test run 63 (13 Dec). ----
+const PRO_SITES = [['boatinternational.com', 44, 6], ['superyachtpartners.com', 37, 8], ['gyrogale.com', 34, 3], ['obmagazine.media', 24, 6], ['dockwalk.com', 20, 7], ['soundingsonline.com', 20, 3]];
+const PRO_SIG = [['Seakeeper', 186], ['Quantum', 164], ['Naiad', 163], ['CMC Marine', 133], ['Humphree', 119]];
+const PRO_FREE = ['Quantum', 'Naiad', 'CMC Marine', 'Sleipner', 'Humphree', 'ABT-TRAC'];
+const PRO_PAID = ['Quantum', 'Naiad', 'CMC Marine', 'ABT-TRAC', 'Fincantieri', 'Isotta Fraschini', 'SKF', 'Humphree', 'Sleipner', 'Kongsberg'];
+const PRO_CSS = '.guar{background:#E3F1E8;color:#1E5631;border-radius:12px;padding:10px 14px;font-size:14px;font-weight:700;margin:0}' +
+  '.pv-proof{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr));gap:14px 24px;background:#fff;border-radius:20px;padding:22px 24px;margin-top:28px;box-shadow:0 1px 2px rgba(31,50,64,.05),0 6px 24px rgba(31,50,64,.06)}.pv-proof b{display:block;font-family:Fraunces,Georgia,serif;font-size:30px;line-height:1.1}.pv-proof span{color:var(--body);font-size:15px}' +
+  '.rep{background:#fff;border-radius:24px;box-shadow:0 1px 2px rgba(31,50,64,.06),0 18px 48px rgba(31,50,64,.12);overflow:hidden;margin-top:22px}.rep .top{background:var(--sea2);color:#fff;padding:18px 24px;display:flex;flex-wrap:wrap;gap:8px 24px;justify-content:space-between;align-items:baseline}.rep .top b{font-family:Fraunces,Georgia,serif;font-size:22px}.rep .top span{color:#E3EEF2;font-size:14px}' +
+  '.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:1px;background:var(--line)}.tile{background:#fff;padding:22px 24px}.tile p{color:var(--body)}.tile h3 i{font-style:normal;font-size:12px;font-weight:800;padding:3px 10px;border-radius:999px;background:var(--mist);color:var(--sea2)}.tile.act{background:#FFF6EC}.tile.act h3 i{background:var(--coral);color:#fff}.tile .bt{font-family:Fraunces,Georgia,serif;font-size:22px;line-height:1.25;margin:4px 0 10px;color:var(--ink)}' +
+  '.bars{display:grid;gap:8px;margin-top:6px}.br{display:grid;grid-template-columns:minmax(0,11em) 1fr auto;gap:10px;align-items:center;font-size:14px}.br .tr{height:12px;background:#EEF1F3;border-radius:6px;overflow:hidden;position:relative}.br .fl{position:absolute;top:0;bottom:0;left:0;background:#E9B38F;border-radius:6px}.br .yo{position:absolute;top:0;bottom:0;left:0;background:var(--sea);border-radius:6px}.br em{font-style:normal;color:var(--muted);white-space:nowrap}' +
+  '.bkey{font-size:13px;color:var(--muted);display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:10px}.bkey i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:6px;vertical-align:-1px}' +
+  '.mv{list-style:none;padding:0;margin:6px 0 0;display:grid;gap:8px}.mv li{display:flex;justify-content:space-between;gap:12px;border-bottom:1px solid #EEF1F3;padding-bottom:8px;font-weight:700}.mv li span{color:var(--muted);font-weight:600}.mv li.me{color:var(--coral)}' +
+  '.paste{background:var(--bg);border:1px dashed #C9D6DD;border-radius:12px;padding:12px 14px;font-size:15px;margin:8px 0 0}.rep .note{font-size:13px;color:var(--muted);padding:14px 24px;border-top:1px solid var(--line);margin:0}' +
+  '.vs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:18px;margin-top:22px}.vs>div{background:#fff;border-radius:20px;padding:22px 24px;box-shadow:0 1px 2px rgba(31,50,64,.05),0 6px 24px rgba(31,50,64,.06)}.vs ol{margin:8px 0 0;padding-left:22px}.vs li{padding:3px 0}.vs li.nw{color:var(--coral);font-weight:800}.vs .paid{border:2px solid var(--coral)}.why{background:#F3EADB;border-radius:18px;padding:18px 22px;margin-top:18px;color:var(--body)}' +
+  '.groups{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:18px;margin-top:22px}.grp{background:#fff;border-radius:20px;padding:24px;box-shadow:0 1px 2px rgba(31,50,64,.05),0 6px 24px rgba(31,50,64,.06)}.grp h3{font-family:Fraunces,Georgia,serif;font-size:26px;color:var(--sea2)}.grp ul{margin:0;padding:0;list-style:none;display:grid;gap:14px}.grp li b{display:block}.grp li span{color:var(--body);font-size:15px}' +
+  '.pro-band{background:var(--sea2);color:#fff;border-radius:24px;padding:32px;display:flex;flex-wrap:wrap;gap:20px 40px;align-items:center;justify-content:space-between}.pro-band h2{color:#fff;margin:0 0 6px}.pro-band p{color:#E3EEF2;margin:0}.pro-band .btn{background:#fff;color:var(--sea2);font-size:18px;padding:14px 28px}' +
+  '.pbox{display:flex;flex-wrap:wrap;gap:28px 48px;background:#fff;border:2px solid var(--sea);border-radius:24px;padding:32px;margin-top:22px}.pbox>div{flex:1 1 300px}.pbox ul{margin:0;padding-left:20px;color:var(--body)}.pbox li{margin:6px 0}.pbox .amt{margin:8px 0}.pbox .btn{width:100%}.pbox .alt2{font-size:14px;text-align:center;margin:10px 0 0;color:var(--muted)}' +
+  '.sticky{position:fixed;left:0;right:0;bottom:0;background:#fff;border-top:1px solid var(--line);padding:10px 16px;display:none;align-items:center;justify-content:space-between;gap:12px;box-shadow:0 -6px 24px rgba(31,50,64,.1);z-index:5}.sticky .btn{padding:10px 22px;min-height:44px}' +
+  '@media(max-width:760px){.sticky{display:flex}.ft{padding-bottom:90px}.br{grid-template-columns:minmax(0,8.5em) 1fr auto}}';
+
 function salesPro() {
-  const buy = '<div class="buy"><span class="tag">Pro</span><div class="amt">&pound;79<span> / month</span></div><p class="muted" style="margin:0">For suppliers who want their own search terms tracked.</p>' +
-    '<a class="btn" id="buy" href="' + esc(buyHref('pro', 'pro')) + '">Buy Pro</a>' +
-    '<p class="alt">Extra markets or languages: &pound;30 a month each</p>' +
-    '<p class="small"><span>Everything in the monthly report</span><span>Cancel at any time</span><span>New results on the 1st of every month</span></p></div>';
-  const hero = '<p class="eyebrow">Pro</p><h1>Track the searches your own buyers make</h1><p class="lead">Pro adds your own search terms, paid ChatGPT next to free, and questions asked as a UK and US buyer, in English. Other markets and languages can be added.</p>' +
-    spTicks(['100 search terms of your own: products, models, competitors', 'Every question asked in English, as a UK and US buyer', 'An alert when a competitor overtakes you']);
-  const rest = '<section class="sp-sec"><h2>What Pro adds</h2><p class="sub">Pro includes everything in the <a href="/monthly-report">monthly report</a>, plus:</p>' + spFeat([
-    ['Your own 100 search terms', 'Up to 100 questions and terms you choose: your products, your model names, your competitors. Tracked every month next to the category questions.'],
-    ['Paid ChatGPT next to free', 'The answers from paid ChatGPT shown beside free ChatGPT, so you can see whether the two give buyers a different shortlist.'],
-    ['Other markets and languages', 'Pro asks in English, as a buyer in the UK and the US. Want France, Italy, Germany or the UAE, in their language? &pound;30 a month each.'],
-    ['Competitor alerts', 'An alert when a competitor overtakes you, so you know when the shortlist changes.']]) + '</section>' +
-    '<section class="sp-sec"><h2>Who Pro is for</h2><div class="sp-who"><div class="fc"><h3>Suppliers selling abroad</h3><p>If your buyers are shipyards and owners in several countries, the shortlist they see can differ by market and language.</p></div><div class="fc"><h3>Brands with named products</h3><p>If buyers search for your model names or compare you by name with a competitor, your own terms show what the AI says.</p></div><div class="fc"><h3>Busy categories</h3><p>If competitors move in and out of the shortlist, alerts tell you when someone overtakes you.</p></div></div></section>' +
-    '<section class="sp-sec"><h2>Why it matters</h2><p class="sub">From our own 1 December 2026 brokerage run (100 buyer questions, 335 answers):</p>' + SP_RUN_FINDINGS + '</section>' +
-    '<section class="sp-sec"><h2>How it works</h2>' + SP_HOW + SP_PLEDGE + '</section>' +
+  const go = esc(buyHref('pro', 'pro'));
+  const buy = '<div class="buy"><span class="tag">Pro</span><div class="amt">&pound;79<span> / month</span></div><p class="muted" style="margin:0">For yacht suppliers, dealers and yards who want AI to name them.</p>' +
+    '<a class="btn" id="buy" href="' + go + '">Start Pro</a>' +
+    '<p class="guar">Not useful in your first month? Tell us and you don&rsquo;t pay.</p>' +
+    '<p class="small"><span>ChatGPT, Gemini, Claude and Perplexity</span><span>Cancel at any time</span><span>New results on the 1st of every month</span></p>' +
+    '<p class="alt">Any market, in English. Other languages &pound;30 a month each</p></div>';
+  const hero = '<p class="eyebrow">Pro</p><h1>Buyers ask AI who to buy from. Make sure it names you.</h1><p class="lead">When ChatGPT recommends a rival, that enquiry is gone. Pro shows you where it happens, and gives you a clear fix every month to win those buyers back.</p>' +
+    spTicks(['Up to 150 questions of your own, local ones included', 'The websites AI cites where you&rsquo;re missing', 'Your fix of the month: the one change most likely to win you more mentions', '3 ready-to-paste answers for the questions you&rsquo;re missing', 'An alert when a rival overtakes you', 'Which brands AI recommends in your category, before each season', 'A real person on hand to answer questions and improve your results with you']);
+  const max = PRO_SITES[0][1];
+  const sites = PRO_SITES.map(function (s) { return '<div class="br"><span>' + s[0] + '</span><div class="tr"><div class="fl" style="width:' + Math.round(s[1] / max * 100) + '%"></div><div class="yo" style="width:' + Math.round(s[2] / max * 100) + '%"></div></div><em>' + s[2] + ' of ' + s[1] + '</em></div>'; }).join('');
+  const sig = PRO_SIG.map(function (b, i) { return '<li>' + (i + 1) + '. ' + b[0] + ' <span>' + b[1] + ' answers</span></li>'; }).join('');
+  const vfree = PRO_FREE.map(function (n) { return '<li>' + n + '</li>'; }).join('');
+  const vpaid = PRO_PAID.map(function (n) { return '<li' + (PRO_FREE.indexOf(n) >= 0 ? '' : ' class="nw"') + '>' + n + '</li>'; }).join('');
+  const rest = '<style>' + PRO_CSS + '</style>' +
+    '<div class="pv-proof"><div><b>19</b><span>yachting categories tracked</span></div><div><b>1,580</b><span>buyer questions asked</span></div><div><b>9,700+</b><span>AI answers recorded so far</span></div><div><b>4</b><span>assistants: ChatGPT, Gemini, Claude, Perplexity</span></div></div>' +
+    '<section class="sp-sec"><h2>What lands in your inbox each month</h2><p class="sub">Seeing your rank once is interesting. Knowing what to change is what moves it. This is a real sample from our stabilisers run.</p>' +
+    '<div class="rep"><div class="top"><b>Your Pro report &middot; December 2026</b><span>Stabilisers &middot; you are 11th &middot; named on 24 of 100 questions</span></div><div class="tiles">' +
+    '<div class="tile act"><h3><i>Fix of the month</i></h3><p class="bt">Get into Boat International&rsquo;s stabiliser coverage.</p><p style="margin:0">AI cited boatinternational.com in 44 answers this month. You were named in only 6 of them. Gemini, Perplexity and Claude all lean on it.</p></div>' +
+    '<div class="tile"><h3><i>Sites AI trusts</i></h3><div class="bars">' + sites + '</div><div class="bkey"><span><i style="background:#E9B38F"></i>Answers citing the site</span><span><i style="background:var(--sea)"></i>Of those, answers naming you</span></div></div>' +
+    '<div class="tile"><h3><i>Rival alert</i></h3><p style="margin:0 0 6px">Three rivals moved above you since last month.</p><ul class="mv"><li>Smartgyro <span>9th &rarr; 7th</span></li><li>Quick Gyro <span>10th &rarr; 9th</span></li><li>Mitsubishi ARG <span>11th &rarr; 10th</span></li><li class="me">You <span>8th &rarr; 11th</span></li></ul></div>' +
+    '<div class="tile"><h3><i>Ready to paste</i></h3><p style="margin:0">Buyers asked: <b>&ldquo;Is it worth combining a gyro with fin stabilisers?&rdquo;</b> AI named three rivals and not you. Add this to your FAQ page:</p><p class="paste">For many yachts over about 20 metres, yes. A gyro steadies the boat at anchor and at low speed; fins add control once under way. We size both to your hull and set them up to work as one system.</p></div>' +
+    '<div class="tile"><h3><i>What AI says about you</i></h3><p style="margin:0">Every answer that names you is checked for wrong products, old details, negative claims and mix-ups with other firms. In one client run, AI confused three companies with the same name and sent buyers to the wrong one.</p></div>' +
+    '<div class="tile"><h3><i>Buying signal</i></h3><p style="margin:0 0 6px">The stabiliser brands AI recommends most this month. For dealers and yards deciding what to stock and fit.</p><ul class="mv">' + sig + '</ul></div>' +
+    '</div><p class="note">Sample from our 5 December 2026 stabilisers run (100 buyer questions, 330 answers). The company is a real gyro maker; we&rsquo;ve hidden its name. Rank changes compare against the 1 December run. Every fix and answer is checked by a person before it is sent.</p></div></section>' +
+    '<section class="sp-sec"><h2>Paying ChatGPT users see a different shortlist</h2><p class="sub">Same question, same day. Buyers asked: <b>&ldquo;Which manufacturers supply zero-speed fin stabiliser systems for 40-60m superyacht new builds?&rdquo;</b></p>' +
+    '<div class="vs"><div><span class="tag">Free ChatGPT</span><ol>' + vfree + '</ol></div><div class="paid"><span class="tag" style="color:var(--coral)">Paid ChatGPT</span><ol>' + vpaid + '</ol></div></div>' +
+    '<div class="why"><b>Why they differ.</b> Paid ChatGPT runs on a bigger model that searches more and often reads twice as many web pages before it answers. The leaders stay the same, but the names below them change. If you&rsquo;re not the market leader, that&rsquo;s where you win or lose buyers, so Pro tracks both on your top 50 questions.</div>' +
+    '<p class="muted" style="font-size:13px;margin-top:10px">From our 13 December 2026 test. Names in coral appear only in the paid answer.</p></section>' +
+    '<section class="sp-sec"><h2>What you get every month</h2><div class="groups">' +
+    '<div class="grp"><h3>See</h3><ul><li><b>Up to 150 questions of your own</b><span>Your markets, products and services, including local ones like &ldquo;yacht refit in Palma&rdquo;.</span></li><li><b>Who is named instead</b><span>Every question, on all four assistants, with the rivals named in your place.</span></li><li><b>Paid ChatGPT next to free</b><span>On your top 50 questions: whether paying users see a different shortlist.</span></li></ul></div>' +
+    '<div class="grp"><h3>Fix</h3><ul><li><b>Your fix of the month</b><span>One clear job, usually an hour or two: get listed on a site AI trusts, or add one answer to your site. Chosen because it&rsquo;s the change most likely to get you named more next month.</span></li><li><b>Sites you&rsquo;re missing</b><span>The publications and sites AI cites when it names your rivals.</span></li><li><b>3 ready-to-paste answers</b><span>FAQ answers or product lines for questions where you&rsquo;re missing.</span></li></ul></div>' +
+    '<div class="grp"><h3>Watch</h3><ul><li><b>Rival alerts</b><span>An email when a competitor overtakes you.</span></li><li><b>What AI says about you</b><span>Wrong facts and negative claims, flagged.</span></li><li><b>A real person</b><span>Ask us anything. We refine your questions, answers and content with you, not just send a report.</span></li><li><b>Buying signal</b><span>Which brands AI recommends in your category, before boat shows and the Med season.</span></li></ul></div>' +
+    '</div></section>' +
+    '<div class="pro-band"><div><h2>Start Pro</h2><p>&pound;79 a month. Your first report within a week of agreeing your questions. Not useful in month one? You don&rsquo;t pay.</p></div><a class="btn" href="' + go + '">Start Pro</a></div>' +
+    '<section class="sp-sec"><h2>Who Pro is for</h2><div class="sp-who">' +
+    '<div class="fc"><h3>Suppliers selling abroad</h3><p>The shortlist buyers see changes by market and language.</p></div>' +
+    '<div class="fc"><h3>Brands with named products</h3><p>See what AI says when buyers compare your models with a rival&rsquo;s.</p></div>' +
+    '<div class="fc"><h3>Service firms in one region</h3><p>Local questions are where a small yard or broker can beat the big names.</p></div>' +
+    '<div class="fc"><h3>Dealers and refit yards</h3><p>Know which brands AI recommends before you stock or fit them.</p></div></div></section>' +
+    '<section class="sp-sec" id="price"><h2>One plan, everything included</h2><div class="pbox"><div><span class="tag">Pro</span><div class="amt">&pound;79<span> / month</span></div><p class="muted">Less than one day of an agency&rsquo;s time, every month.</p><p class="guar" style="margin:12px 0">Not useful in your first month? Tell us and you don&rsquo;t pay.</p><a class="btn" href="' + go + '">Start Pro</a><p class="alt2">Cancel at any time. Any market in English; other languages &pound;30 a month each.</p></div>' +
+    '<div><ul><li>Up to 150 questions of your own, on your markets, local ones included</li><li>Your rank and score on ChatGPT, Gemini, Claude and Perplexity</li><li>Your fix of the month</li><li>The websites AI cites where you&rsquo;re missing</li><li>3 ready-to-paste answers a month</li><li>Rival alerts</li><li>What AI says about you, checked monthly</li><li>Buying signal for your category</li><li>Paid ChatGPT next to free, on your top 50 questions</li><li>A real person to answer questions and improve your results</li></ul></div></div></section>' +
+    '<section class="sp-sec"><h2>How it works</h2><div class="grid steps" style="margin-top:18px">' +
+    '<div><div class="step">1 &middot; Agree your questions</div><p style="color:var(--body)">Up to 150, written with you: your products, your markets, how your buyers ask.</p></div>' +
+    '<div><div class="step">2 &middot; We ask every month</div><p style="color:var(--body)">On the 1st, all four assistants answer with web search on. We record every brand and every site cited.</p></div>' +
+    '<div><div class="step">3 &middot; You get your to-do list</div><p style="color:var(--body)">We check it, then send your report, your fix, your answers and any alerts.</p></div></div>' + SP_PLEDGE + '</section>' +
     '<section class="sp-sec"><h2>Questions</h2>' + spFaq([
-      ['How do we choose my 100 search terms?', 'We agree them with you before the first run: your products, models and competitors, and the way your buyers phrase their questions.'],
-      ['Which markets are included?', 'The UK and the US, in English. Each extra market or language is &pound;30 a month.'],
-      ['Can I cancel?', 'Yes. Pro can be cancelled at any time.'],
+      ['Who writes my questions?', 'We do, with your input. We agree up to 150 with you before the first run.'],
+      ['What if AI already names us?', 'Then Pro shows where you&rsquo;re slipping, which rivals are closing in, and the sites that keep you there.'],
+      ['What if it&rsquo;s not for us?', 'If the first month isn&rsquo;t useful, just tell us and you don&rsquo;t pay for it. No forms, no small print.'],
+      ['Can I cancel?', 'Yes, at any time.'],
+      ['Which markets are included?', 'Any market you sell into: your 150 questions cover them, asked in English. Questions in another language, such as French or Italian, are &pound;30 a month per language.'],
       ['Does paying change my place in the league?', 'No. Rankings come only from what the assistants say.'],
-      ['Is there a smaller option?', 'Yes. The <a href="/monthly-report">monthly report</a> covers your category questions on all four assistants' + (decOffer() ? ', and is &pound;10 a month in December.' : ' for &pound;20 a month.')]]) + '</section>' +
-    '<div class="cta-band"><div><h2>Start Pro</h2><p>&pound;79 a month. Extra markets or languages &pound;30 a month each. Cancel at any time.</p></div><a class="btn" href="' + esc(buyHref('pro', 'pro')) + '">Buy Pro</a></div>';
-  return salesShell('pro', 'Pro AI visibility tracking for yacht suppliers | YachtingSignals', 'Pro, 79 pounds a month: track your own 100 search terms, paid and free ChatGPT, UK and US buyers in English, with alerts when a competitor overtakes you.', hero, buy, rest);
+      ['How are answers scored?', 'Each brand is scored out of 100, weighted by how many people use each assistant: ChatGPT 71%, Gemini 19%, Claude 7%, Perplexity 3%.']]) + '</section>' +
+    '<div class="sticky"><b>Pro &pound;79/mo</b><a class="btn" href="' + go + '">Start Pro</a></div>';
+  return salesShell('pro', 'Pro AI visibility for yacht suppliers | YachtingSignals', 'Pro, 79 pounds a month: your own 150 buyer questions tracked on ChatGPT, Gemini, Claude and Perplexity, the sites AI cites where you are missing, a fix each month, rival alerts and ready-to-paste answers.', hero, buy, rest);
 }
 
 function salesFix() {
-  const buy = '<div class="buy"><span class="tag" style="color:var(--coral)">Visibility fix</span><div class="amt">&pound;250<span> one-off</span></div><p class="muted" style="margin:0">For one buyer question where AI leaves you out.</p>' +
-    '<a class="btn" id="buy" href="' + esc(buyHref('fix', 'fix')) + '">Buy the visibility fix</a>' +
-    '<p class="small"><span>One payment, no subscription</span><span>One page rewritten, ready to paste</span><span>Re-checked on the next two monthly runs</span></p></div>';
+  const buy = '<div class="buy"><span class="tag" style="color:var(--coral)">Visibility fix</span><div class="amt" style="font-size:34px">Just ask</div><p class="muted" style="margin:0">We can write the content for your gaps. Speak to us: our rates are very reasonable.</p>' +
+    '<a class="btn" id="buy" href="' + esc(buyHref('fix', 'fix')) + '">Speak to us</a>' +
+    '<p class="small"><span>Content for the questions AI misses you on</span><span>One page rewritten, ready to paste</span><span>Re-checked on the next two monthly runs</span></p></div>';
   const hero = '<p class="eyebrow">Visibility fix</p><h1>AI doesn&rsquo;t name you for a question that matters? We fix that page.</h1><p class="lead">Pick one buyer question. We fix the one page that should answer it. Next month&rsquo;s report shows if it worked.</p>' +
     spTicks(['One named buyer question, like &ldquo;best stabilisers for a 40m yacht&rdquo;', 'The page that should answer it, rewritten and ready to paste', 'The sites AI cites for that question, and how to get on them']);
   const rest = '<section class="sp-sec"><h2>What you get</h2>' + spFeat([
@@ -809,12 +867,12 @@ function salesFix() {
     '<div class="pledge"><b>An honest promise.</b> The fix promises the work and an honest measurement, not a ranking: assistants change, and new text can take one or two monthly runs to be picked up.</div></section>' +
     '<section class="sp-sec"><h2>Questions</h2>' + spFaq([
       ['Which question do you fix?', 'One you choose, where AI names your rivals and not you. Not sure which? We suggest the one closest to a sale.'],
-      ['Do I need the monthly report first?', 'No. We re-check your question on the next two monthly runs. The <a href="/monthly-report">monthly report</a> then tracks every question.'],
+      ['Do I need Pro first?', 'No. We re-check your question on the next two monthly runs. <a href="/pro">Pro</a> then tracks up to 150 questions of your own.'],
       ['Who makes the changes on my website?', 'You or your web team. We write the page ready to paste.'],
       ['Can you guarantee I will be named?', 'No. Nobody can promise what an assistant will say. We promise the work and an honest re-check.'],
-      ['Is it a subscription?', 'No. It is a one-off payment of &pound;250.']]) + '</section>' +
-    '<div class="cta-band"><div><h2>Fix the question that costs you work</h2><p>&pound;250, one-off. Next month&rsquo;s report shows if it worked.</p></div><a class="btn" href="' + esc(buyHref('fix', 'fix')) + '">Buy the visibility fix</a></div>';
-  return salesShell('visibility-fix', 'Visibility fix: get named for the buyer question you miss | YachtingSignals', 'AI does not name you for a buyer question that matters? For a one-off 250 pounds we fix the one page that should answer it, and the next monthly runs show if it worked.', hero, buy, rest);
+      ['What does it cost?', 'Speak to us. Our rates are very reasonable, and we agree the price before any work starts.']]) + '</section>' +
+    '<div class="cta-band"><div><h2>Fix the question that costs you work</h2><p>We can write the content for your gaps. Speak to us: our rates are very reasonable.</p></div><a class="btn" href="' + esc(buyHref('fix', 'fix')) + '">Speak to us</a></div>';
+  return salesShell('visibility-fix', 'Visibility fix: get named for the buyer question you miss | YachtingSignals', 'AI does not name you for a buyer question that matters? We write the content for your gaps, at very reasonable rates, and the next monthly runs show if it worked.', hero, buy, rest);
 }
 // =================== END SERVICE SALES PAGES ===================
 
@@ -830,7 +888,7 @@ function q3Box() {
 function cmpReportPrice() { return decOffer() ? '&pound;10/mo in December (then &pound;20)' : '&pound;20/mo'; }
 function homeCompare() {
   const rows = [
-    ['YachtingSignals', 'Report ' + cmpReportPrice() + ' &middot; Pro &pound;79/mo &middot; Fix &pound;250', '<b>Up to 100 per category.</b> Pro adds 100 of your own', 'We do, with your input'],
+    ['YachtingSignals', 'Pro &pound;79/mo &middot; free check', '<b>Up to 100 per category.</b> Pro adds up to 150 of your own', 'We do, with your input'],
     ['Otterly.AI', '$29/mo', '15', 'You'],
     ['Peec AI', '$95/mo', '50', 'You'],
     ['Semrush AI Visibility', '$99/mo', '25', 'You'],
@@ -845,7 +903,7 @@ function homeCompare() {
 }
 function comparePage() {
   const rows = [
-    ['YachtingSignals', 'Yachting AI visibility reports, plus a one-off fix', 'Free check. Monthly report ' + cmpReportPrice() + '. Pro &pound;79/mo (100 prompts), extra markets &pound;30/mo each. Fix &pound;250 one-off.', 'We write the questions, with your input.', 'ChatGPT, Gemini, Claude, Perplexity. Monthly.', 'Yes. A public monthly league per category.', 'Yes, as a service.'],
+    ['YachtingSignals', 'Yachting AI visibility reports, plus content for your gaps', 'Free check. Pro &pound;79/mo (up to 150 prompts, with recommendations, content gap analysis and draft content), extra languages &pound;30/mo each. Content for your gaps on request.', 'We write the questions, with your input.', 'ChatGPT, Gemini, Claude, Perplexity. Monthly.', 'Yes. A public monthly league per category.', 'Yes, as a service.'],
     ['Otterly.AI', 'Self-serve tracking tool', 'Lite $29/mo (15 prompts). Standard $189 (100). Premium $489 (400).', 'You', 'You pick the engines. More engines means fewer prompts.', 'No', 'No'],
     ['Peec AI', 'Self-serve tracking tool', 'Starter $95/mo (50 prompts). Pro $245 (150). Advanced $495 (350).', 'You', '3 engines from a list of 9. Claude is not on the list below Enterprise.', 'No', 'No'],
     ['Semrush AI Visibility Toolkit', 'Tracking inside an SEO suite', '$99/mo (25 prompts). 50 more prompts $60/mo.', 'You', 'ChatGPT and Google AI Mode for prompt tracking.', 'No', 'No'],
@@ -865,7 +923,7 @@ function comparePage() {
     '<section class="sp-sec"><h2>Sources</h2><p class="cmp-src">' + [['Otterly.AI', 'https://otterly.ai/pricing'], ['Peec AI', 'https://peec.ai/pricing'], ['Semrush', 'https://www.semrush.com/kb/1493-ai-visibility-toolkit'], ['Ahrefs', 'https://ahrefs.com/pricing'], ['Profound', 'https://www.tryprofound.com/pricing'], ['BeFound.ai', 'https://www.befound.ai/pricing'], ['Carl Henry Global aiVIP', 'https://carlhenryglobal.com/en/aivip/ai-visibility-yachting'], ['Agency pricing guide (Nutshell)', 'https://www.nutshell.com/blog/geo-costs']].map(function (s) { return '<a href="' + s[1] + '" rel="nofollow noopener" target="_blank">' + s[0] + '</a>'; }).join(' &middot; ') + '</p></section>' +
     '<section class="sp-sec" id="start" style="scroll-margin-top:20px"><h2>Get started</h2><p class="sub">Pick a service. We reply with the next step, usually the same day.</p><div style="max-width:640px">' +
     '<form method="post" action="/start" class="card" style="position:relative">' + HP +
-    '<label for="c-plan">Which service?</label><select id="c-plan" name="plan"><option value="report">Monthly report, ' + cmpReportPrice() + '</option><option value="pro">Pro, &pound;79/mo</option><option value="fix">Visibility fix, &pound;250</option><option value="unsure">Not sure yet</option></select>' +
+    '<label for="c-plan">Which service?</label><select id="c-plan" name="plan"><option value="pro">Pro, &pound;79/mo</option><option value="fix">Content for my gaps</option><option value="unsure">Not sure yet</option></select>' +
     '<label for="c-company">Company name</label><input id="c-company" name="company" required maxlength="80" autocomplete="organization"><label for="c-email">Work email</label><input id="c-email" name="email" type="email" required maxlength="120" autocomplete="email"><label for="c-website">Website</label><input id="c-website" name="website" maxlength="120" placeholder="example.com"><label for="c-note">Anything we should know? (optional)</label><textarea id="c-note" name="note" rows="3" maxlength="600"></textarea><button type="submit">Get started</button></form>' +
     '<p class="muted">Nothing is charged until you pay a link we send. Want to look first? <a href="/check">Run the free check</a>.</p></div></section>' +
     
@@ -876,13 +934,13 @@ function comparePage() {
 
 const PLANS = {
   report: { name: 'Monthly report', get price() { return decOffer() ? '&pound;10 a month, December offer' : '&pound;20 a month'; }, head: 'Get the monthly report', get line() { return 'Every month: your rank and AI visibility score, every buyer question with your result on each assistant, the websites each one trusts, and how it describes you. ' + (decOffer() ? 'December offer for new sign-ups: &pound;10 a month instead of &pound;20, fixed for 12 months, or &pound;100 a year instead of &pound;200.' : 'Founding price &pound;20 a month, fixed for 12 months, or &pound;200 a year.'); }, cta: 'Request the monthly report' },
-  pro: { name: 'Pro', price: '&pound;79 a month', head: 'Get Pro', line: 'Everything in the monthly report, plus 100 search terms of your own, paid ChatGPT shown next to free, and questions asked as a UK and US buyer in English. Extra markets or languages: &pound;30 a month each.', cta: 'Request Pro' },
+  pro: { name: 'Pro', price: '&pound;79 a month', head: 'Start Pro', line: 'Tell us who you are. We reply within one working day with your payment link and a first draft of your questions. Any market in English; other languages &pound;30 a month each.', cta: 'Start Pro' },
   unsure: { name: 'Not sure yet', price: '', head: 'Get started', line: '', cta: 'Get started' },
-  fix: { name: 'Visibility fix', price: '&pound;250 one-off', head: 'Book the visibility fix', line: 'One buyer question where AI names your rivals and not you. We fix the page that should answer it, list the sites to get on, and re-check it on the next two monthly runs.', cta: 'Book the fix' }
+  fix: { name: 'Content for your gaps', price: '', head: 'Speak to us about content for your gaps', line: 'Tell us the questions where AI names your rivals and not you. We write the content for those gaps, at very reasonable rates, and re-check them on the next monthly runs.', cta: 'Speak to us' }
 };
 const HP = '<div class="hp" aria-hidden="true"><label for="hp">Leave this empty</label><input id="hp" name="hp" tabindex="-1" autocomplete="off"></div>';
 function planPage(planKey, msg) {
-  const k = PLANS[planKey] ? planKey : 'report';
+  const k = PLANS[planKey] && planKey !== 'report' ? planKey : 'pro'; // monthly report withdrawn 9 Dec 2026
   SP_MSG = msg || ''; let res; try { res = k === 'pro' ? salesPro() : k === 'fix' ? salesFix() : salesReport(); } finally { SP_MSG = ''; }
   return res;
 }
@@ -896,7 +954,7 @@ function planPageOld(planKey, msg) {
 }
 async function planPost(req, env) {
   const f = await req.formData();
-  const k = String(f.get('plan') || ''); if (!PLANS[k]) return planPage('report', 'Please choose a plan.');
+  const k = String(f.get('plan') || ''); if (!PLANS[k]) return planPage('pro', 'Please choose a plan.');
   if (String(f.get('hp') || '')) return sitePage('Thank you', '<main class="narrow"><h1>Thank you</h1></main>', { noindex: true });
   const company = String(f.get('company') || '').trim().slice(0, 80), email = String(f.get('email') || '').trim().slice(0, 120), website = String(f.get('website') || '').trim().slice(0, 120), note = ((k === 'report' && f.get('billing') ? 'Billing: ' + (String(f.get('billing')) === 'yearly' ? 'yearly' : 'monthly') + '. ' : '') + String(f.get('note') || '').trim()).slice(0, 640);
   if (company.length < 2 || !CK_EMAIL.test(email)) return planPage(k, 'Please enter your company name and a valid email address.');
@@ -929,6 +987,7 @@ async function recommendsSection(env, live) {
   const MON = ['January','February','March','April','May','June','July','August','September','October','November','December'];
   const upd = mx ? Number(mx.slice(8, 10)) + ' ' + MON[Number(mx.slice(5, 7)) - 1] + ' ' + mx.slice(0, 4) : '';
   if (have['ai-cited-sources-superyacht']) b += btn('ai-cited-sources-superyacht', 'Websites AI trusts');
+  try { const gd = await env.DB.prepare("SELECT 1 AS x FROM articles WHERE status = 'live' AND slug = 'google-ai-search-guidance-yachting'").first(); if (gd) b += btn('google-ai-search-guidance-yachting', 'Guide: Google\u2019s AI search advice for yachting'); } catch (e) {}
   return '<section class="s" id="ai-recommends"><p class="eyebrow">Insights</p><h2>What AI recommends in each category</h2><p style="color:var(--body);max-width:760px">The AI verdict on every category: who is winning, who is missing and why. See where you stand before your competitors do.</p><p class="muted" style="margin:0">Updated monthly' + (upd ? '. Latest: ' + upd : '') + '.</p><div class="sect" style="margin-top:18px">' + b + '</div><p style="margin:16px 0 0"><a href="/insights" style="font-weight:700">All insights &rarr;</a></p></section>';
 }
 async function homePage(env, url) {
@@ -966,10 +1025,9 @@ async function homePage(env, url) {
     '<div><div class="step">2 &middot; Record</div><p style="color:var(--body)">Every brand named is recorded in order, with every website the assistant cited. Each assistant runs on the model its free app gives most people.</p></div>' +
     '<div><div class="step">3 &middot; Score</div><p style="color:var(--body)">Brands are scored out of 100, weighted by real use: ChatGPT 71%, Gemini 19%, Claude 7%, Perplexity 3%. Together these cover about 95% of AI assistant use.</p></div></div>' +
     '<div class="pledge"><b>Nobody pays to be in the league.</b> Rankings come only from what the assistants say. Paying customers get their own report and help with their gaps, never a place in the table.</div></section>';
-  h += '<section class="s" id="pricing"><h2>Simple pricing</h2><p style="color:var(--body);max-width:760px">Not sure yet? <a href="#check" style="font-weight:700">Start with the free check</a>. The monthly plans can be cancelled at any time.</p><div class="grid" style="margin-top:22px;align-items:stretch">' +
-    '<div class="card price feat"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span class="tag">Monthly report</span>' + (decOffer() ? '<span class="badge" style="background:#A8462C;color:#fff">December: 50% off</span>' : '<span class="badge">Start here</span>') + '</div>' + (decOffer() ? '<div class="amt"><span style="font-family:Fraunces,Georgia,serif;font-size:24px;text-decoration:line-through;color:#C9DAE2;font-weight:700;margin-right:8px">&pound;20</span>&pound;10<span> / month</span></div><p style="margin:0;font-weight:800">December offer: 50% off for new sign-ups, fixed for 12 months. Or &pound;100 a year (was &pound;200).</p>' : '<div class="amt">&pound;20<span> / month</span></div><p class="muted" style="margin:0">Founding price, fixed for 12 months. Or &pound;200 a year.</p>') + '<ul><li>Monthly buyer questions on ChatGPT, Gemini, Claude and Perplexity</li><li>Your rank, AI visibility score and movement</li><li>Every answer, with your result on each assistant</li><li>The websites each assistant trusts in your category</li><li>How each assistant describes you, with errors flagged</li></ul><a class="btn" href="/monthly-report">See the monthly report</a></div>' +
-    '<div class="card price pro"><span class="tag">Pro</span><div class="amt">&pound;79<span> / month</span></div><p class="muted" style="margin:0">For suppliers who want their own search terms tracked.</p><ul><li>Everything in the monthly report</li><li>100 search terms of your own: products, models, competitors</li><li>Paid ChatGPT shown next to free</li><li>UK and US buyers, in English. Extra markets or languages &pound;30/month each</li><li>An alert when a competitor overtakes you</li></ul><a class="btn" href="/pro">See Pro</a></div>' +
-    '<div class="card price fix"><span class="tag">Visibility fix</span><div class="amt">&pound;250<span> one-off</span></div><p class="muted" style="margin:0">For one buyer question where AI leaves you out.</p><ul><li>One buyer question where AI names rivals, not you</li><li>The page that should answer it, rewritten and ready to paste</li><li>The sites AI cites for that question, and how to get on them</li><li>Next month&rsquo;s report shows if it worked</li></ul><a class="btn" href="/visibility-fix">See the fix</a></div></div>' +
+  h += '<section class="s" id="pricing"><h2>Simple pricing</h2><p style="color:var(--body);max-width:760px">Not sure yet? <a href="#check" style="font-weight:700">Start with the free check</a>. Pro can be cancelled at any time.</p><div class="grid" style="margin-top:22px;align-items:stretch">' +
+    '<div class="card price pro"><span class="tag">Pro</span><div class="amt">&pound;79<span> / month</span></div><p class="muted" style="margin:0">For suppliers who want AI to name them when buyers ask.</p><ul><li>Up to 150 questions of your own, local ones included</li><li>The websites AI cites where you&rsquo;re missing</li><li>Your fix of the month, plus 3 ready-to-paste answers</li><li>Rival alerts, and what AI says about you</li><li>Paid ChatGPT next to free on your top 50 questions</li><li>A real person to answer questions and improve your results</li></ul><a class="btn" href="/pro">See what you get with Pro</a></div>' +
+    '<div class="card price fix"><span class="tag">Content for your gaps</span><div class="amt" style="font-size:34px">Just ask</div><p class="muted" style="margin:0">We can write the content for your gaps. Speak to us: our rates are very reasonable.</p><ul><li>One buyer question where AI names rivals, not you</li><li>The page that should answer it, rewritten and ready to paste</li><li>The sites AI cites for that question, and how to get on them</li><li>Next month&rsquo;s report shows if it worked</li></ul><a class="btn" href="/visibility-fix">Speak to us</a></div></div>' +
     '<p class="muted" style="margin-top:16px">The fix promises the work and an honest measurement, not a ranking: assistants change, and new text can take one or two monthly runs to be picked up.</p></section>';
   h += homeCompare();
   h += '<section class="s card" id="check" style="padding:30px"><div style="display:flex;flex-wrap:wrap;gap:20px 40px"><div style="flex:1 1 280px"><h2 style="font-size:28px">Free check: does ChatGPT recommend you?</h2><p style="color:var(--body);margin:0">We ask free ChatGPT 3 buyer questions about what you sell, with web search on, and show you whether you are named. About a minute. No sign-up, no card.</p></div>' +
@@ -979,20 +1037,20 @@ async function homePage(env, url) {
     '<details><summary>Is this the same as SEO?</summary><p>Related, but not the same. Google ranks pages; an AI assistant reads a handful of pages and writes its own shortlist. You can rank well on Google and still be missing from ChatGPT&rsquo;s answer.</p></details>' +
     '<details><summary>Why these assistants?</summary><p>ChatGPT, Gemini, Claude and Perplexity together cover about 95% of AI assistant use. Microsoft Copilot has no public way to run these questions, so it is left out, and Gemini stands in for Google&rsquo;s AI Overviews.</p></details>' +
     '<details><summary>Why do results move from month to month?</summary><p>Assistants search the web fresh each time and their models change. The report records the model behind every answer and only treats a movement as real once it holds for two months.</p></details>' +
-    '<details><summary>Can I pay to move up the league?</summary><p>No. The league shows only what the assistants say. The &pound;250 fix helps you improve what they read about you, and the next monthly runs show whether it worked.</p></details></div></section></div>';
+    '<details><summary>Can I pay to move up the league?</summary><p>No. The league shows only what the assistants say. Content for your gaps helps you improve what they read about you, and the next monthly runs show whether it worked.</p></details></div></section></div>';
   return sitePage("YachtingSignals: superyacht suppliers AI assistants recommend", h, { desc: "Monthly league tables of which superyacht suppliers ChatGPT, Gemini, Claude and Perplexity recommend. Free check: does ChatGPT recommend your company?", ld: "{\"@context\":\"https://schema.org\",\"@graph\":[{\"@type\":\"Organization\",\"@id\":\"https://yachtingsignals.com/#org\",\"name\":\"YachtingSignals\",\"alternateName\":[\"Yachting Signals\",\"yachtingsignals.com\"],\"url\":\"https://yachtingsignals.com/\",\"description\":\"Independent monthly measurement of which superyacht suppliers ChatGPT, Gemini, Claude and Perplexity recommend, with AI visibility reports for suppliers.\",\"sameAs\":[\"https://github.com/aliprentice/yacht\"]},{\"@type\":\"WebSite\",\"@id\":\"https://yachtingsignals.com/#site\",\"name\":\"YachtingSignals\",\"url\":\"https://yachtingsignals.com/\",\"publisher\":{\"@id\":\"https://yachtingsignals.com/#org\"}}]}" });
 }
 
 // Sitemap: the public pages, plus one league page per active category that has published results.
-// lastmod for a league is the date of its latest public run; static pages carry none (no honest date to give).
+// lastmod for a league is the date its latest public run finished (last answer); static pages carry none (no honest date to give).
 async function sitemapXml(env) {
   const base = 'https://yachtingsignals.com';
-  const urls = [{ loc: base + '/' }, { loc: base + '/league' }, { loc: base + '/check' }, { loc: base + '/privacy' }, { loc: base + '/monthly-report' }, { loc: base + '/pro' }, { loc: base + '/visibility-fix' }, { loc: base + '/compare' }, { loc: base + '/about' }];
+  const urls = [{ loc: base + '/' }, { loc: base + '/league' }, { loc: base + '/check' }, { loc: base + '/privacy' }, { loc: base + '/pro' }, { loc: base + '/visibility-fix' }, { loc: base + '/compare' }, { loc: base + '/about' }];
   const cats = (await env.DB.prepare('SELECT id FROM categories WHERE active = 1 ORDER BY name').all()).results;
   for (const c of cats) {
     const run = await publicRun(env, c.id);
     if (!run) continue;
-    const r = await env.DB.prepare('SELECT substr(created_at, 1, 10) AS d FROM runs WHERE id = ?').bind(run.id).first();
+    const r = await env.DB.prepare('SELECT substr(MAX(created_at), 1, 10) AS d FROM answers WHERE run_id = ?').bind(run.id).first();
     urls.push({ loc: base + '/league/' + encodeURIComponent(c.id), lastmod: r && r.d });
   }
   urls.push({ loc: base + '/insights' });
@@ -1038,12 +1096,12 @@ const app = {
       if (path === '/sitemap.xml') return await sitemapXml(env);
       if (path === '/' + INDEXNOW_KEY + '.txt') return new Response(INDEXNOW_KEY, { headers: { 'content-type': 'text/plain; charset=utf-8' } });
       if (path === '/') return await homePage(env, url);
-      if (path === '/monthly-report') return salesReport();
+      if (path === '/monthly-report') return Response.redirect(url.origin + '/pro', 301); // monthly report withdrawn 9 Dec 2026 (ali: reports are lead gen only)
       if (path === '/pro') return salesPro();
       if (path === '/visibility-fix') return salesFix();
       if (path === '/compare') return comparePage();
       if (path === '/about') return aboutPage();
-      if (path === '/start') return req.method === 'POST' ? await planPost(req, env) : Response.redirect(url.origin + '/' + (PLAN_PAGE[url.searchParams.get('plan')] || 'monthly-report') + '#request', 301);
+      if (path === '/start') return req.method === 'POST' ? await planPost(req, env) : Response.redirect(url.origin + '/' + (PLAN_PAGE[url.searchParams.get('plan')] || 'pro') + '#request', 301);
       if (path === '/privacy') return privacyPage();
       if (path === '/check' && req.method === 'POST') return await ckStart(req, env);
       if (path === '/check') return ckPage('Does ChatGPT recommend your company? Free check | YachtingSignals', ckForm(''), true);
@@ -1118,9 +1176,9 @@ const app = {
 // ---- Outreach report pages (/r/<slug>), private links, noindex. Data: outreach_pages table + the league run in D1.
 const YR_ENG = ['openai', 'gemini', 'claude', 'perplexity'];
 const YR_EN = { openai: 'ChatGPT', gemini: 'Gemini', claude: 'Claude', perplexity: 'Perplexity' };
-const YR_CATN = { stabilisers: 'superyacht stabilisers', decking: 'superyacht decking and flooring', lighting: 'superyacht lighting', brokerage: 'superyacht brokerage and charter', tenders: 'superyacht tenders and limo tenders', watermakers: 'superyacht watermakers', glazing: 'superyacht glazing and windows', passerelles: 'superyacht passerelles and gangways', 'island-yachts': 'yacht charters and yacht sales in the Bahamas', yachtsblue: 'yacht brokerage, new build advisory and refit in Florida' };
-const YR_CATS = { stabilisers: 'Stabilisers', decking: 'Decking & flooring', lighting: 'Lighting', brokerage: 'Brokerage & charter', tenders: 'Tenders & limo tenders', watermakers: 'Watermakers', glazing: 'Glazing & windows', passerelles: 'Passerelles & gangways', 'island-yachts': 'Bahamas charter & sales', yachtsblue: 'Florida brokerage & new build advisory' };
-const YR_RUNDATE = { 12: '18 November 2026', 15: '21 November 2026', 16: '21 November 2026', 17: '22 November 2026', 18: '24 November 2026', 19: '25 November 2026', 20: '28 November 2026', 21: '28 November 2026', 44: '4 December 2026', 45: '4 December 2026' };
+const YR_CATN = { stabilisers: 'superyacht stabilisers', decking: 'superyacht decking and flooring', lighting: 'superyacht lighting', brokerage: 'superyacht brokerage and charter', tenders: 'superyacht tenders and limo tenders', watermakers: 'superyacht watermakers', glazing: 'superyacht glazing and windows', passerelles: 'superyacht passerelles and gangways', refit: 'superyacht refit and repair yards', interiors: 'superyacht interiors and furniture', avit: 'superyacht AV, IT and automation', hvac: 'superyacht air conditioning and HVAC', paint: 'superyacht paint and coatings', refit: 'superyacht refit and repair yards', interiors: 'superyacht interiors and furniture', avit: 'superyacht AV, IT and automation', hvac: 'superyacht air conditioning and HVAC', paint: 'superyacht paint and coatings', 'island-yachts': 'yacht charters and yacht sales in the Bahamas', yachtsblue: 'yacht brokerage, new build advisory and refit in Florida', nicholson: 'crewed yacht charter, yacht sales and management worldwide', asiayacht: 'yacht sales, Southeast Asia charter and yacht management in Hong Kong and Asia', mantaray: 'hydrofoil boats, efficient day boats and hydrofoil craft and systems for professional use', krm: 'superyacht refit and rebuild yards in Turkey and the Eastern Mediterranean', stationsat: 'yacht and maritime satellite connectivity, crew internet and maritime IT' };
+const YR_CATS = { stabilisers: 'Stabilisers', decking: 'Decking & flooring', lighting: 'Lighting', brokerage: 'Brokerage & charter', tenders: 'Tenders & limo tenders', watermakers: 'Watermakers', glazing: 'Glazing & windows', passerelles: 'Passerelles & gangways', refit: 'Refit & repair', interiors: 'Interiors & furniture', avit: 'AV, IT & automation', hvac: 'HVAC & air conditioning', paint: 'Paint & coatings', refit: 'Refit & repair', interiors: 'Interiors & furniture', avit: 'AV, IT & automation', hvac: 'HVAC & air conditioning', paint: 'Paint & coatings', 'island-yachts': 'Bahamas charter & sales', yachtsblue: 'Florida brokerage & new build advisory', nicholson: 'Worldwide charter, sales & management', asiayacht: 'Hong Kong & Asia sales, charter & management', mantaray: 'Hydrofoil boats & foil systems', krm: 'Turkey & East Med refit yards', stationsat: 'Maritime connectivity & IT' };
+const YR_RUNDATE = { 12: '18 November 2026', 15: '21 November 2026', 16: '21 November 2026', 17: '22 November 2026', 18: '24 November 2026', 19: '25 November 2026', 20: '28 November 2026', 21: '28 November 2026', 38: '4 December 2026', 39: '4 December 2026', 40: '4 December 2026', 41: '4 December 2026', 42: '4 December 2026', 44: '4 December 2026', 45: '4 December 2026', 50: '7 December 2026', 51: '8 December 2026', 52: '9 December 2026', 57: '10 December 2026', 58: '10 December 2026' };
 const YR_CSS = `:root{--bg:#FBF8F3;--fg:#1F3240;--muted:#4E5F6C;--line:#E4DDD2;--card:#FFFFFF;--hero:#1F3240;--hero2:#2B4556;--herofg:#FFFFFF;--herosub:#C9D3DB;--accent:#1F7A99;--eyebrow:#8FD0EC;--yes:#1D6B4F;--yesbg:#DDF0E7;--no:#8A4B1B;--nobg:#F6E6D8;--na:#6B7780;
 --display:'Fraunces',Georgia,serif;--body:'Nunito Sans',system-ui,-apple-system,sans-serif}
 @media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--bg:#121C24;--fg:#E7EDF1;--muted:#A9B7C1;--line:#2B3A46;--card:#1A2731;--hero:#0B141B;--hero2:#1E3140;--herofg:#FFFFFF;--herosub:#B8C6D0;--accent:#7CC4E0;--eyebrow:#8FD0EC;--yes:#9BE0BF;--yesbg:#183A2D;--no:#F1BE93;--nobg:#3E2A1B;--na:#8996A0;color-scheme:dark}}
@@ -1279,7 +1337,7 @@ function yrCompute(m, d) {
 }
 function yrHeadline(b, i) {
   let s = `${b} is named in ${i.ans} of ${i.total} AI answers to ${i.nq} buyer questions about ${YR_CATN[i.cat]}, which puts you ${yrOrd(i.rank)} of ${i.nm} brands. `;
-  s += `The category leader, ${i.leader}, is named in ${i.ld_ans}. `;
+  s += i.rank === 1 ? `The next brand, ${i.leader}, is named in ${i.ld_ans}. ` : `The category leader, ${i.leader}, is named in ${i.ld_ans}. `;
   const pe = i.per_e, ne = i.nE, be = i.best_e;
   if (pe.openai === 0) s += `ChatGPT, which handles about 7 in 10 AI searches, did not name you in any of its ${ne.openai} answers. `;
   else if (pe.openai / ne.openai < pe[be] / ne[be] / 2) s += `You do far better on ${YR_EN[be]} (${pe[be]} of ${ne[be]}) than on ChatGPT (${pe.openai} of ${ne.openai}), and ChatGPT carries most of the traffic. `;
@@ -1347,13 +1405,18 @@ function yrRender(m, i) {
   if (i.own) h.push(`<p class="sub">Your site, ${yrEsc(i.own)}, was cited ${yrTm(i.own_c)} across all ${i.total} answers` + (i.ld_dom ? `; ${yrEsc(i.ld_dom)} was cited ${yrTm(i.ld_c)}.` : '.') + '</p>');
   if (i.pubs.length) h.push('<p class="sub">Sites read most often in the answers that named other brands but not you:</p><ul class="plain">' + i.pubs.map(p => `<li><b>${yrEsc(p[0])}</b>, in ${p[1]} answers</li>`).join('') + '</ul>');
   h.push('</section>');
-  h.push('<section><h2>Your quickest wins</h2><div class="wins">');
-  yrWins(i).forEach(([t, txt], k) => h.push(`<div class="win"><span class="num">${k + 1}</span><h3>${yrEsc(t)}</h3><p>${yrEsc(txt)}</p></div>`));
-  h.push('</div></section>');
-  h.push("<section class=\"offer\"><div><h3>Monthly report, " + (decOffer() ? "£10 a month (December offer)" : "£20 a month") + "</h3><p>Every month: your rank and score, every buyer question with your result on each assistant, who was named instead and how the AI describes you. " + (decOffer() ? "December offer for new sign-ups: £10 a month instead of £20, fixed for 12 months, or £100 a year instead of £200." : "Founding price £200 a year.") + "</p></div><div><h3>Pro, £79 a month</h3><p>Everything in the monthly report, plus your own 100 search terms, paid and free ChatGPT compared, and every question asked in English as a UK and US buyer. Extra markets or languages £30 a month each.</p></div><div><h3>Visibility fix, £250</h3><p>AI doesn't name you for one of the questions above? We fix that one page, and next month's report shows if it worked.</p></div></section>");
-  h.push("<section class=\"next\"><h2>Next steps if you're interested</h2><ol><li><b>Reply or email.</b> Reply to the message you received, or write to <a href=\"mailto:ali@yachtingsignals.com\">ali@yachtingsignals.com</a>. A one-line \"interested\" is enough.</li><li><b>We agree what to track.</b> We confirm your category, the competitors you care about and the search terms your buyers use (up to 100 of your own on Pro).</li><li><b>You get the monthly report.</b> " + (decOffer() ? "£10 a month (December offer, fixed for 12 months) or £100 a year" : "£20 a month, or £200 a year at the founding price") + ", or Pro at £79 a month. Each report shows your rank, every question and who was named instead.</li><li><b>Optional: the £250 fix.</b> Ready-to-use page text and publications to approach, based on the wins above. The next report shows whether it worked.</li></ol></section>");
+  const isPro = /-pro-/.test(String(m.slug || ''));
+  if (isPro) {
+    h.push(`<section class="next"><h2>These are your ${i.nq} questions. Pro takes you to 150.</h2><p>This report covers ${i.nq} buyer questions written for ${yrEsc(m.company)}. With Pro you get up to 150, on any market, country, product or service you choose, and we build your AI visibility around them, including any promotions you need.</p><ul class="plain"><li><b>Up to 150 questions of your own</b>, asked of ChatGPT, Gemini, Claude and Perplexity every month.</li><li><b>Any market, country, product or service</b>, new launches and promotions included.</li><li><b>Your quickest wins</b>: the few changes most likely to get you named, and which to do first.</li><li><b>Recommendations, a content gap analysis and draft content</b>, so you know what to change and have the words ready.</li><li><b>A real person to talk to</b>: ask questions, change your questions, or talk through your results or content at any time.</li></ul><p>Want to see where Pro would take you? Reply to the message you received or write to <a href="mailto:ali@yachtingsignals.com">ali@yachtingsignals.com</a>.</p></section>`);
+  } else {
+    h.push('<section><h2>Your quickest wins</h2><div class="wins">');
+    yrWins(i).forEach(([t, txt], k) => h.push(`<div class="win"><span class="num">${k + 1}</span><h3>${yrEsc(t)}</h3><p>${yrEsc(txt)}</p></div>`));
+    h.push('</div></section>');
+  }
+  h.push("<section class=\"offer\"><div><h3>Pro, £79 a month</h3><p>Your rank, score and every answer each month, plus up to 150 questions of your own on any market, country, product or service, your quickest wins, recommendations, a content gap analysis and draft content. And a real person to talk to about your questions, results or content at any time.</p></div><div><h3>Content for your gaps</h3><p>We can write the content for your gaps too. Speak to us: our rates are very reasonable.</p></div></section>");
+  h.push("<section class=\"next\"><h2>Next steps if you're interested</h2><ol><li><b>Reply or email.</b> Reply to the message you received, or write to <a href=\"mailto:ali@yachtingsignals.com\">ali@yachtingsignals.com</a>. A one-line \"interested\" is enough.</li><li><b>We agree what to track.</b> We confirm your category, the competitors you care about and the search terms your buyers use (up to 150 of your own on Pro).</li><li><b>You start Pro.</b> £79 a month. Each monthly report shows your rank, every question and who was named instead.</li><li><b>Optional: content for your gaps.</b> We can write it for you. Speak to us: our rates are very reasonable.</li></ol></section>");
   h.push(`<p class="fine">Prepared from ${i.nq} buyer questions asked of ChatGPT, Gemini, Claude and Perplexity with web search on, on ${YR_RUNDATE[i.run]} (${i.total} answers). Quotes are taken from the AI's answers, not from ${yrEsc(b)}, and YachtingSignals has not checked them. Results come from the assistants' official connections and can differ slightly from what a signed-in user sees. </p>`);
-  h.push(`<p class="fine">Questions, or want the monthly report or the fix? Reply to the message you received or write to <b>ali@yachtingsignals.com</b>. See the full league at <a href="https://yachtingsignals.com/league/${cat}">yachtingsignals.com/league/${cat}</a>. <a href="https://yachtingsignals.com/privacy">Privacy</a>.</p>`);
+  h.push(`<p class="fine">Questions, or want Pro or content for your gaps? Reply to the message you received or write to <b>ali@yachtingsignals.com</b>. See the full league at <a href="https://yachtingsignals.com/league/${cat}">yachtingsignals.com/league/${cat}</a>. <a href="https://yachtingsignals.com/privacy">Privacy</a>.</p>`);
   h.push('</div></main>');
   return [head, h.join('\n')];
 }
@@ -1439,7 +1502,7 @@ async function llmsTxt(env) {
   let rows = [];
   try { rows = (await env.DB.prepare("SELECT slug, title, description FROM articles WHERE status = 'live' ORDER BY published_at DESC").all()).results; } catch (e) { rows = []; }
   if (rows.length) { t += '\n## Insights\n\n'; for (const r of rows) t += '- [' + r.title + '](' + CANON_BASE + '/insights/' + r.slug + ')' + (r.description ? ': ' + r.description : '') + '\n'; }
-  t += '\n## For suppliers\n\n- [Free AI check](' + CANON_BASE + '/check): three buyer questions on free ChatGPT for your company\n- [Pricing](' + CANON_BASE + '/#pricing)\n- [Monthly report](' + CANON_BASE + '/monthly-report): monthly AI visibility report for one category\n- [Pro](' + CANON_BASE + '/pro): 79 pounds a month; own search terms, paid and free ChatGPT, UK and US buyers in English, extra markets or languages 30 pounds a month each\n- [Visibility fix](' + CANON_BASE + '/visibility-fix): 250 pounds one-off; we fix the one page that should get you named for a buyer question you miss\n- [Compare](' + CANON_BASE + '/compare): prices and services of AI visibility tools and agencies compared with YachtingSignals\n';
+  t += '\n## For suppliers\n\n- [Free AI check](' + CANON_BASE + '/check): three buyer questions on free ChatGPT for your company\n- [Pricing](' + CANON_BASE + '/#pricing)\n- [Pro](' + CANON_BASE + '/pro): 79 pounds a month; up to 150 questions of your own on any market, product or service, with recommendations, content gap analysis and draft content\n- [Visibility fix](' + CANON_BASE + '/visibility-fix): content for your gaps, at very reasonable rates on request; we write the pages that should get you named for buyer questions you miss\n- [Compare](' + CANON_BASE + '/compare): prices and services of AI visibility tools and agencies compared with YachtingSignals\n';
   return new Response(t, { headers: { 'content-type': 'text/plain; charset=utf-8' } });
 }
 
